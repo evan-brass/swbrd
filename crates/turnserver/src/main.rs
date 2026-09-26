@@ -27,7 +27,7 @@ use stun::{
 	addr::{Addr4, Addr6, Xor},
 	known,
 };
-use tracing::trace;
+use tracing::{info, trace, warn};
 use tracing_subscriber::EnvFilter;
 use tun_rs::DeviceBuilder;
 use zerocopy::{
@@ -180,6 +180,7 @@ impl Server {
 			t = t.or(unsafe { self.timeouts.cursor_mut_from_ptr(&*client) }.remove());
 		}
 		let client = t.expect("Fuck, in order to *recover* the Rc<Client> from a list/tree we must *remove* it which returns Option<Rc<Client>>.  Since the object presumably is in at least one collection, we tried both and failed.");
+		info!(mapped = %client.mapped, relayed = %client.relayed, "client removed");
 		self.poll.deregister(&client, CONN)
 	}
 	/// All of our timeouts are the same duration, so keeping the list sorted is just pushing to the back of the list
@@ -206,6 +207,7 @@ impl Server {
 			break (ret, v);
 		};
 		// 2. Create the client
+		let tcp = matches!(conn, Conn::Tcp(_));
 		let client = Rc::new(Client {
 			conn,
 			mapped,
@@ -223,6 +225,7 @@ impl Server {
 		self.timeouts.push_back(client.clone());
 		// 5. Insert the client into the relayed tree
 		i.insert(client);
+		info!(%mapped, %relayed, tcp, "client added");
 		Ok(relayed)
 	}
 }
@@ -507,12 +510,23 @@ pub fn main() -> Result<Never> {
 					let (stream, mapped) = match listener.accept() {
 						Err(e) if e.kind() == ErrorKind::Interrupted => continue,
 						Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-						v => v?,
+						Err(e) if e.kind() == ErrorKind::ConnectionAborted => continue,
+						// EMFILE etc.: leave the rest in the backlog and retry after the next poll
+						Err(reason) => {
+							warn!(?reason, "accept failed");
+							break;
+						}
+						Ok(v) => v,
 					};
-					stream.set_tcp_nodelay(true)?;
 					let mapped = mapped.as_socket_ipv6().expect("");
+					if let Err(reason) = stream.set_tcp_nodelay(true) {
+						warn!(?reason, %mapped, "set_tcp_nodelay failed");
+						continue;
+					}
 
-					server.new_client(Conn::Tcp(stream.into()), mapped)?;
+					if let Err(reason) = server.new_client(Conn::Tcp(stream.into()), mapped) {
+						warn!(?reason, %mapped, "failed to add tcp client");
+					}
 				},
 				Err(UDP) => loop {
 					let mut control_buffer = [0; nix::sys::socket::cmsg_space::<in6_pktinfo>()];
@@ -557,8 +571,6 @@ pub fn main() -> Result<Never> {
 						}
 						Action::Reply(end) => end,
 						Action::Allocate(authkey) => {
-							let socket =
-								Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
 							let local = SockAddr::from(SocketAddrV6::new(
 								Ipv6Addr::from_octets(local.ipi6_addr.s6_addr),
 								3478,
@@ -568,12 +580,24 @@ pub fn main() -> Result<Never> {
 							let mapped = SocketAddrV6::new(sender.ip(), sender.port(), 0, 0);
 							let peer = SockAddr::from(mapped);
 
-							socket.set_reuse_address(true)?;
-							socket.set_reuse_port(true)?;
-							socket.set_nonblocking(true)?;
-							SockRef::from(&socket).set_path_mtu_discovery(true)?;
-							// Bind to whatever local address the packet was received to
-							socket.bind(&local)?;
+							let setup = || -> Result<Socket, Error> {
+								let socket =
+									Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+								socket.set_reuse_address(true)?;
+								socket.set_reuse_port(true)?;
+								socket.set_nonblocking(true)?;
+								SockRef::from(&socket).set_path_mtu_discovery(true)?;
+								// Bind to whatever local address the packet was received to
+								socket.bind(&local)?;
+								Ok(socket)
+							};
+							let socket = match setup() {
+								Ok(v) => v,
+								Err(reason) => {
+									warn!(?reason, %mapped, "failed to create udp allocation socket");
+									continue;
+								}
+							};
 							// Connect to whatever remote address
 							match socket.connect(&peer) {
 								Ok(_) => {}
@@ -587,7 +611,14 @@ pub fn main() -> Result<Never> {
 								}
 							};
 
-							let relayed = server.new_client(Conn::Udp(socket.into()), mapped)?;
+							let relayed =
+								match server.new_client(Conn::Udp(socket.into()), mapped) {
+									Ok(v) => v,
+									Err(reason) => {
+										warn!(?reason, %mapped, "failed to add udp client");
+										continue;
+									}
+								};
 							// Since we successfully allocated a client, we respond from our unconnected socket (connected socket gets eaten by server)
 							let xor_relayed =
 								Addr6::new(*relayed.ip(), relayed.port()).xor(&msg.txid);

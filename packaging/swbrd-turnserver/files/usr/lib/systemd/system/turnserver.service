@@ -12,7 +12,8 @@ User=swbrd
 AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
 NoNewPrivileges=yes
-Restart=no
+Restart=on-failure
+LimitNOFILE=65536
 EnvironmentFile=/etc/default/swbrd-turnserver
 ExecStart=/usr/libexec/swbrd/turnserver $TURNSERVER_ARGS
 
