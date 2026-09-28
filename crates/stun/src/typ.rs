@@ -4,51 +4,57 @@ use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned, try_t
 #[derive(
 	Debug, Clone, Copy, PartialEq, Eq, KnownLayout, Immutable, Unaligned, TryFromBytes, IntoBytes,
 )]
-pub enum Class {
-	Request = 0x00,
-	Response = 0x01,
+pub enum ReqMethod {
+	Bind = 0x01, // Technically the spec has 0x11 as a bind indication, but there's no handling required for those packets so treating them as a parse error is fine I think.
+	Allocate = 0x03,
+	Refresh = 0x04,
+	Send = 0x16,
+	Recv = 0x17,
+	AddExpectation = 0x08,
+	AssignChannel = 0x09,
+}
+#[repr(u8)]
+#[derive(
+	Debug, Clone, Copy, PartialEq, Eq, KnownLayout, Immutable, Unaligned, TryFromBytes, IntoBytes,
+)]
+pub enum ResMethod {
+	Bound = 0x01,
+	NotBound = 0x11,
+	Allocated = 0x03,
+	NotAllocated = 0x13,
+	Refreshed = 0x04,
+	NotRefreshed = 0x14,
+	ExpectationAdded = 0x08,
+	ExpectationNotAdded = 0x18,
+	ChannelAssigned = 0x09,
+	ChannelNotAssigned = 0x19,
+}
+impl ReqMethod {
+	pub fn to_ok(self) -> ResMethod {
+		match self {
+			ReqMethod::Send | ReqMethod::Recv => {
+				panic!("Indication type methods have no response.")
+			}
+			_ => try_transmute!(self).unwrap(),
+		}
+	}
+	pub fn to_err(self) -> ResMethod {
+		match self {
+			ReqMethod::Send | ReqMethod::Recv => {
+				panic!("Indication type methods have no response.")
+			}
+			_ => try_transmute!(self as u8 | 0x10).unwrap(),
+		}
+	}
 }
 
 #[repr(u8)]
 #[derive(
 	Debug, Clone, Copy, PartialEq, Eq, KnownLayout, Immutable, Unaligned, TryFromBytes, IntoBytes,
 )]
-#[non_exhaustive]
-pub enum Method {
-	Bind = 0x01,
-	Allocate = 0x03,
-	Refresh = 0x04,
-	Send = 0x16,
-	Recv = 0x17,
-	AddPermission = 0x08,
-	UseChannel = 0x09,
-
-	// Don't use these:
-	// As a client, treat any response.method != request.method as an error
-	// As a server, use .to_err to get these variants
-	#[doc(hidden)]
-	Fuck = 0x11, // Bind Error or Bind Indication
-	#[doc(hidden)]
-	#[deprecated]
-	This = 0x13, // Allocate Error
-	#[doc(hidden)]
-	Shit = 0x14, // Refresh Error
-	#[doc(hidden)]
-	#[deprecated]
-	So = 0x18, // AddPermission Error
-	#[doc(hidden)]
-	#[deprecated]
-	Ass = 0x19, // UseChannel Error
-}
-impl Method {
-	pub fn to_err(self) -> Self {
-		let t = self as u8;
-		assert_eq!(t & 0x10, 0, "to_err can't be called on {self:?}");
-		try_transmute!(self as u8 ^ 0x10).unwrap()
-	}
-	pub fn is_err(&self) -> bool {
-		!matches!(self, Self::Send | Self::Recv) && *self as u8 & 0x10 != 0
-	}
+pub enum Typ {
+	Request(ReqMethod) = 0x00,
+	Response(ResMethod) = 0x01,
 }
 
 #[repr(u32)]

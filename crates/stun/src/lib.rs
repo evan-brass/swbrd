@@ -37,8 +37,7 @@ impl Authkey {
 #[repr(C)]
 #[derive(Debug, PartialEq, Eq, KnownLayout, TryFromBytes, IntoBytes, SplitAt)]
 pub struct Stun {
-	pub class: Class,
-	pub method: Method,
+	pub typ: Typ,
 	#[doc(hidden)]
 	pub length: Cell<U16>,
 	pub txid: Txid,
@@ -59,19 +58,11 @@ impl Stun {
 			.via_into_bytes();
 		ret
 	}
-	pub fn new(
-		class: Class,
-		method: Method,
-		buffer: &mut [u8],
-	) -> Result<&mut Self, SizeError<&mut [u8], Self>> {
+	pub fn new(typ: Typ, buffer: &mut [u8]) -> Result<&mut Self, SizeError<&mut [u8], Self>> {
 		// Write valid bytes into the buffer before trying to read it as a &mut Stun
 		if buffer.len() >= 20 {
 			// This is less then ideal.  1.8 billion slice indexes instead of 3 raw pointers... sux
-			class
-				.write_to(&mut buffer[offset_of!(Self, class)..][..size_of_val(&class)])
-				.unwrap();
-			method
-				.write_to(&mut buffer[offset_of!(Self, method)..][..size_of_val(&method)])
+			typ.write_to(&mut buffer[offset_of!(Self, typ)..][..size_of_val(&typ)])
 				.unwrap();
 			U16::new(0)
 				.write_to(&mut buffer[offset_of!(Self, length)..][..size_of::<U16>()])

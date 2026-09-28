@@ -3,7 +3,7 @@ use std::net::{Ipv6Addr, SocketAddrV6};
 use eyre::Result;
 
 use common::{Packet, read_network, write_network_udp};
-use stun::{Authkey, Class, Method, Stun, addr::Addr6, known};
+use stun::{Authkey, Typ, ReqMethod, ResMethod, Stun, addr::Addr6, known};
 use tun_rs::DeviceBuilder;
 use zerocopy::TryFromBytes;
 
@@ -39,11 +39,11 @@ fn main() -> Result<Never> {
 		let Ok(msg) = Stun::try_mut_from_bytes(&mut buffer) else {
 			continue;
 		};
-		if (msg.class, msg.method) != (Class::Request, Method::Bind) {
+		if msg.typ != Typ::Request(ReqMethod::Bind) {
 			continue;
 		}
 
-		msg.class = Class::Response;
+		msg.typ = Typ::Response(ResMethod::Bound);
 		msg.length.get_mut().set(0);
 		let mapped = Addr6::new(ip.src.into(), udp.src_port.get()).xor(&msg.txid);
 		msg.append_val(known::XOR_MAPPED_ADDRESS, &mapped);

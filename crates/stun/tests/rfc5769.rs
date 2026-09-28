@@ -49,8 +49,7 @@ fn vector_2_1_decode() {
 	let mut buffer = Vec::from(VECTOR_2_1);
 
 	let msg = Stun::try_mut_from_bytes(&mut buffer).unwrap();
-	assert_eq!(msg.class, Class::Request);
-	assert_eq!(msg.method, Method::Bind);
+	assert_eq!(msg.typ, Typ::Request(ReqMethod::Bind));
 
 	let authkey = Authkey::new(b"VOkJxbRl1RmTxUk/WvJxBt");
 	msg.length.set(U16::new(0));
@@ -87,7 +86,7 @@ fn vector_2_1_decode() {
 #[test]
 fn vector_2_1_encode() {
 	let mut buffer = vec![0x20; size_of_val(VECTOR_2_1)];
-	let msg = Stun::new(Class::Request, Method::Bind, &mut buffer).unwrap();
+	let msg = Stun::new(Typ::Request(ReqMethod::Bind), &mut buffer).unwrap();
 	msg.txid = Txid::Magic {
 		id: [
 			0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
@@ -141,8 +140,7 @@ fn vector_2_2_decode() {
 	let mut buffer = Vec::from(VECTOR_2_2);
 
 	let msg = Stun::try_mut_from_bytes(&mut buffer).unwrap();
-	assert_eq!(msg.class, Class::Response);
-	assert_eq!(msg.method, Method::Bind);
+	assert_eq!(msg.typ, Typ::Response(ResMethod::Bound));
 
 	let authkey = Authkey::new(b"VOkJxbRl1RmTxUk/WvJxBt");
 	msg.length.set(U16::new(0));
@@ -176,7 +174,7 @@ fn vector_2_2_decode() {
 #[test]
 fn vector_2_2_encode() {
 	let mut buffer = vec![0x20; size_of_val(VECTOR_2_2)];
-	let msg = Stun::new(Class::Response, Method::Bind, &mut buffer).unwrap();
+	let msg = Stun::new(Typ::Response(ResMethod::Bound), &mut buffer).unwrap();
 	msg.txid = Txid::Magic {
 		id: [
 			0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
