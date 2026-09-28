@@ -3,8 +3,8 @@
 use core::{cell::Cell, mem::offset_of};
 
 use zerocopy::{
-	AlignedTryCastError, FromBytes, Immutable, IntoBytes, KnownLayout, SizeError, SplitAt,
-	TryFromBytes, Unaligned, network_endian::U16,
+	FromBytes, Immutable, IntoBytes, KnownLayout, SizeError, SplitAt, TryCastError, TryFromBytes,
+	Unaligned, network_endian::U16,
 };
 
 pub use crate::parse::*;
@@ -35,7 +35,7 @@ impl Authkey {
 }
 
 #[repr(C)]
-#[derive(Debug, PartialEq, Eq, KnownLayout, Unaligned, TryFromBytes, IntoBytes, SplitAt)]
+#[derive(Debug, PartialEq, Eq, KnownLayout, TryFromBytes, IntoBytes, SplitAt)]
 pub struct Stun {
 	pub class: Class,
 	pub method: Method,
@@ -80,11 +80,11 @@ impl Stun {
 			txid.write_to(&mut buffer[offset_of!(Self, txid)..][..size_of_val(&txid)])
 				.unwrap();
 		}
-		match Self::try_mut_from_bytes(buffer).map_err(AlignedTryCastError::from) {
+		match Self::try_mut_from_bytes(buffer) {
 			Ok(v) => Ok(v),
-			Err(AlignedTryCastError::Alignment(a)) => match a {},
-			Err(AlignedTryCastError::Size(s)) => Err(s),
-			Err(AlignedTryCastError::Validity(_)) => unreachable!(),
+			Err(TryCastError::Alignment(a)) => panic!("{a}"),
+			Err(TryCastError::Size(s)) => Err(s),
+			Err(TryCastError::Validity(_)) => unreachable!(),
 		}
 	}
 }

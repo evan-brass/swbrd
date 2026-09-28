@@ -23,7 +23,7 @@ use std::{
 	time::{Duration, Instant},
 };
 use stun::{
-	Authkey, Class, Method, Parse, Parsed, Stun,
+	Authkey, Class, Method, Parse, Parsed, Stun, Txid,
 	addr::{Addr4, Addr6, Xor},
 	known,
 };
@@ -269,7 +269,12 @@ enum Action {
 	Close,
 }
 fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
-	if msg.txid.id == [0; 12] {
+	if matches!(
+		msg.txid,
+		Txid::Magic {
+			id: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+		}
+	) {
 		return Action::Drop;
 	}
 	if msg.class != Class::Request {
@@ -611,14 +616,14 @@ pub fn main() -> Result<Never> {
 								}
 							};
 
-							let relayed =
-								match server.new_client(Conn::Udp(socket.into()), mapped) {
-									Ok(v) => v,
-									Err(reason) => {
-										warn!(?reason, %mapped, "failed to add udp client");
-										continue;
-									}
-								};
+							let relayed = match server.new_client(Conn::Udp(socket.into()), mapped)
+							{
+								Ok(v) => v,
+								Err(reason) => {
+									warn!(?reason, %mapped, "failed to add udp client");
+									continue;
+								}
+							};
 							// Since we successfully allocated a client, we respond from our unconnected socket (connected socket gets eaten by server)
 							let xor_relayed =
 								Addr6::new(*relayed.ip(), relayed.port()).xor(&msg.txid);

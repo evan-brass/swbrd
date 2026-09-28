@@ -52,21 +52,9 @@ impl Method {
 }
 
 #[repr(u32)]
-#[derive(
-	Default, Debug, Clone, Copy, PartialEq, Eq, KnownLayout, Immutable, TryFromBytes, IntoBytes,
-)]
-pub enum Cookie {
-	#[default]
-	Magic = u32::to_be(0x2112_A442),
-}
-
-#[repr(C, packed)]
-#[derive(
-	Debug, Clone, Copy, PartialEq, Eq, KnownLayout, Immutable, Unaligned, TryFromBytes, IntoBytes,
-)]
-pub struct Txid {
-	cookie: Cookie,
-	pub id: [u8; 12],
+#[derive(Debug, Clone, Copy, PartialEq, Eq, KnownLayout, Immutable, TryFromBytes, IntoBytes)]
+pub enum Txid {
+	Magic { id: [u8; 12] } = u32::to_be(0x2112_A442),
 }
 impl Default for Txid {
 	fn default() -> Self {
@@ -85,9 +73,6 @@ impl Txid {
 		#[cfg(not(feature = "rand"))]
 		let id = [0x99; 12];
 
-		Self {
-			cookie: Cookie::Magic,
-			id,
-		}
+		Self::Magic { id }
 	}
 }
