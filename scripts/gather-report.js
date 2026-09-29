@@ -1,16 +1,19 @@
-#!/usr/bin/env -S deno run --allow-run=ssh --allow-write=reports
+#!/usr/bin/env -S deno run --allow-run=ssh --allow-read=reports --allow-write=reports
 // Snapshot who's using turn.evan-brass.net and how much they're moving, without the
 // `netstat -WnutS` + paste-each-IP-into-bgp.he.net routine.
 //
-//   ./scripts/turn-report.js                 # append one snapshot to reports/turn-report.jsonl
-//   ./scripts/turn-report.js --no-geoip       # skip the GeoLite2 lookups on turn
-//   ./scripts/turn-report.js --quiet          # only errors on stderr, no summary
+//   ./scripts/gather-report.js                 # append one snapshot to reports/turn-report.jsonl
+//   ./scripts/gather-report.js --since=-24h    # client window (journalctl --since syntax); default: previous snapshot
+//   ./scripts/gather-report.js --no-geoip       # skip the GeoLite2 lookups on turn
+//   ./scripts/gather-report.js --quiet          # only errors on stderr, no summary
 //
 // Run this from the repo root (the default --out path, and the --allow-write permission above,
 // are relative to it -- same assumption scripts/e2e.js makes about serving
 // from ROOT).
 //
 // Pulls one bundle of read-only diagnostics over `ssh turn 'sudo -n sh -s'`:
+//   - turnserver's `allocate` log lines since the previous snapshot: these decide who the clients
+//     are, and which iceServers username each one authenticated with
 //   - `ss` sessions on :3478 (real client IP, since every client gets its own connected socket --
 //     see etc/nftables.conf's turn_acct table for why byte accounting doesn't need conntrack)
 //   - the turn_acct per-client counters and santa's abuse-list sizes, both via `nft -j list`
@@ -41,6 +44,7 @@ function die(message) {
 const opts = {
 	out: 'reports/turn-report.jsonl',
 	geoipDir: '/var/lib/GeoIP',
+	since: null,
 	geoip: true,
 	quiet: false,
 };
@@ -50,6 +54,9 @@ for (const arg of Deno.args) {
 	switch (key) {
 		case 'out':
 			opts.out = value;
+			break;
+		case 'since':
+			opts.since = value;
 			break;
 		case 'geoip-dir':
 			opts.geoipDir = value;
@@ -67,7 +74,38 @@ for (const arg of Deno.args) {
 
 // ---------------------------------------------------------------- collection
 
+// The client window opens where the previous snapshot left off, so a run of snapshots sees every
+// allocation exactly once.  With no previous snapshot (or a fresh --out) fall back to a day.
+async function previousTs(path) {
+	let text;
+	try {
+		text = await Deno.readTextFile(path);
+	} catch (e) {
+		if (e instanceof Deno.errors.NotFound) return null;
+		throw e;
+	}
+	const last = text.trimEnd().split('\n').pop();
+	try {
+		return last ? JSON.parse(last).ts ?? null : null;
+	} catch {
+		warn(`last line of ${path} isn't JSON, ignoring it for --since`);
+		return null;
+	}
+}
+const until = new Date();
+let since = opts.since;
+if (since === null) {
+	const prev = await previousTs(opts.out);
+	since = prev ? `@${Math.floor(Date.parse(prev) / 1000)}` : '-24h';
+}
+// Spliced into the remote shell line below.
+if (!/^[-+@\w :.]+$/.test(since)) die(`--since doesn't look like a journalctl time: ${since}`);
+
 const REMOTE_SCRIPT = `set -e
+echo ===ALLOCS===
+# tracing colours its output even into the journal; strip the escapes before matching.
+journalctl -u turnserver --since '${since}' --until '@${Math.floor(until / 1000)}' -o cat --no-pager \\
+	| sed 's/\x1b\\[[0-9;]*m//g' | grep -a ' allocate user=' || true
 echo ===SESSIONS===
 ss -tunH 'sport = :3478'
 echo ===ACCT===
@@ -209,6 +247,22 @@ function parseHealth(text, units) {
 	return health;
 }
 
+// `2026-09-29T17:30:43.577783Z  INFO turnserver: allocate user="user" mapped=[::ffff:1.2.3.4]:63025`
+function parseAllocs(text) {
+	const out = [];
+	for (const line of text.split('\n')) {
+		if (line.trim().length === 0) continue;
+		const m = line.match(/^(\S+)\s.* allocate user="((?:[^"\\]|\\.)*)" mapped=(\S+)$/);
+		if (!m) {
+			warn(`unrecognized allocate line, skipping: ${line}`);
+			continue;
+		}
+		out.push({ ts: m[1], user: m[2], ...parseAddrPort(m[3]) });
+	}
+	return out;
+}
+
+const allocs = parseAllocs(sections.ALLOCS ?? '');
 const sessions = parseSessions(sections.SESSIONS ?? '');
 const acctSets = nftSets(sections.ACCT ?? '{}');
 const abuseSets = nftSets(sections.ABUSE ?? '{}');
@@ -222,62 +276,58 @@ const health = parseHealth(sections.HEALTH ?? '', [
 
 // ---------------------------------------------------------------- reconcile by client IP
 
+// Clients are whoever allocated in the window.  ss sessions and the nft counters only annotate
+// them: the counters roll on a 1h idle timeout, so a client from early in a long window may have
+// aged out of turn_acct and shows zero bytes, and anything in turn_acct that never allocated
+// (scanners, bare STUN binds) isn't a client at all.
 const clients = new Map();
-function client(ip) {
-	let c = clients.get(ip);
+for (const a of allocs) {
+	let c = clients.get(a.ip);
 	if (!c) {
 		c = {
-			ip,
+			ip: a.ip,
+			usernames: [],
+			allocations: 0,
+			first_allocate: a.ts,
+			last_allocate: a.ts,
 			sessions: [],
 			bytes_in: 0,
 			packets_in: 0,
 			bytes_out: 0,
 			packets_out: 0,
-			abuse: { naughty_listed: false, rst_meter_hits: null },
 			geo: null,
 		};
-		clients.set(ip, c);
+		clients.set(a.ip, c);
 	}
-	return c;
+	if (!c.usernames.includes(a.user)) c.usernames.push(a.user);
+	c.allocations++;
+	c.last_allocate = a.ts;
 }
 
 for (const s of sessions) {
-	client(s.ip).sessions.push({
+	clients.get(s.ip)?.sessions.push({
 		proto: s.proto,
 		peer_port: s.port,
 		state: s.state,
 	});
 }
-for (const name of ['in4', 'in6']) {
-	for (const raw of acctSets.get(name) ?? []) {
-		const { val, packets, bytes } = counterFor(raw);
-		Object.assign(client(normalizeIp(val)), {
-			bytes_in: bytes,
-			packets_in: packets,
-		});
+for (const [names, bytesKey, packetsKey] of [
+	[['in4', 'in6'], 'bytes_in', 'packets_in'],
+	[['out4', 'out6'], 'bytes_out', 'packets_out'],
+]) {
+	for (const name of names) {
+		for (const raw of acctSets.get(name) ?? []) {
+			const { val, packets, bytes } = counterFor(raw);
+			const c = clients.get(normalizeIp(val));
+			if (c) Object.assign(c, { [bytesKey]: bytes, [packetsKey]: packets });
+		}
 	}
 }
-for (const name of ['out4', 'out6']) {
-	for (const raw of acctSets.get(name) ?? []) {
-		const { val, packets, bytes } = counterFor(raw);
-		Object.assign(client(normalizeIp(val)), {
-			bytes_out: bytes,
-			packets_out: packets,
-		});
-	}
-}
-// santa's naughty_list/rst_meter are box-wide RST-flood tracking, not TURN-specific (nginx's own
-// proxy churn trips it too -- see the comment in etc/nftables.conf). Only annotate IPs that are
-// already TURN clients from ss/turn_acct above; don't let unrelated RST-flood sources masquerade
-// as clients here.
-for (const raw of abuseSets.get('naughty_list') ?? []) {
-	const ip = normalizeIp(counterFor(raw).val);
-	if (clients.has(ip)) clients.get(ip).abuse.naughty_listed = true;
-}
-for (const raw of abuseSets.get('rst_meter') ?? []) {
-	const { val, packets } = counterFor(raw);
-	const ip = normalizeIp(val);
-	if (clients.has(ip)) clients.get(ip).abuse.rst_meter_hits = packets;
+
+// Distinct clients per username -- the number to watch before retiring a credential.
+const usernames = {};
+for (const c of clients.values()) {
+	for (const u of c.usernames) usernames[u] = (usernames[u] ?? 0) + 1;
 }
 
 // ---------------------------------------------------------------- geoip (on turn, via mmdblookup)
@@ -379,12 +429,14 @@ if (opts.geoip) {
 // ---------------------------------------------------------------- report
 
 const report = {
-	version: 1,
-	ts: new Date().toISOString(),
+	version: 2,
+	ts: until.toISOString(),
+	window: { since, until: until.toISOString() },
 	clients: [...clients.values()].sort((a, b) =>
 		(b.bytes_in + b.bytes_out) - (a.bytes_in + a.bytes_out)
 	),
 	aggregate: {
+		usernames,
 		turnserver_link: turnserverLink,
 		abuse: {
 			naughty_list_size: (abuseSets.get('naughty_list') ?? []).length,
@@ -405,7 +457,9 @@ say(`appended to ${opts.out}`);
 if (!opts.quiet) {
 	console.error(
 		paint('1;32', ' ok'),
-		`${report.clients.length} client(s), ` +
+		`${report.clients.length} client(s) [${
+			Object.entries(usernames).map(([u, n]) => `${u}=${n}`).join(' ') || 'no allocations'
+		}], ` +
 			`${
 				(turnserverLink.rx_bytes + turnserverLink.tx_bytes).toLocaleString()
 			} bytes on the tun link, ` +

@@ -1,9 +1,9 @@
 <!doctype html>
 <!--
-	TURN relay dashboard: reads reports/turn-report.jsonl (appended to by scripts/turn-report.js)
+	TURN relay dashboard: reads reports/turn-report.jsonl (appended to by scripts/gather-report.js)
 	straight off the server. fetch() doesn't work from file://, so serve the repo root:
 
-		file-server        # then open http://localhost:4507/scripts/turn-dashboard.html
+		file-server        # then open http://localhost:4507/reports/
 
 	?report=<url> points it at a different JSONL file; ?limit=<n> caps how many snapshots it shows.
 -->
@@ -233,6 +233,9 @@
 	.stat .sub.good {
 		color: var(--good);
 	}
+	.stat .sub.warning {
+		color: var(--warning);
+	}
 	.stat .sub.critical {
 		color: var(--critical);
 	}
@@ -443,14 +446,15 @@
 		border-radius: 999px;
 		font-size: 11px;
 		font-weight: 600;
+		background: var(--surface-2);
+		color: var(--ink-soft);
 	}
 	.pill.warn {
 		background: color-mix(in srgb, var(--warning) 20%, transparent);
 		color: var(--warning);
 	}
-	.pill.crit {
-		background: color-mix(in srgb, var(--critical) 18%, transparent);
-		color: var(--critical);
+	.pill + .pill {
+		margin-left: 4px;
 	}
 	.dot {
 		width: 6px;
@@ -552,7 +556,7 @@
 	<div class="grid-2">
 		<div class="card">
 			<h2>Clients this snapshot</h2>
-			<p class="caption">One row per client IP seen on :3478 or still carrying an active byte counter.</p>
+			<p class="caption">One row per client IP that allocated since the previous snapshot. Bytes are from the rolling 1h counters, so a client idle for over an hour shows none.</p>
 			<div id="clients"></div>
 		</div>
 		<div class="card">
@@ -575,6 +579,8 @@
 		var LIMIT = Number(params.get('limit')) || 200;
 		var REPORT = [];
 		var LOADED_AT;
+		// iceServers usernames being retired: flagged wherever they show up.
+		var LEGACY_USERNAMES = ['guest'];
 
 		// -------------------------------------------------------------- helpers
 
@@ -737,11 +743,22 @@
 			}
 			wrap.appendChild(statTile('Relay traffic', fmtBytes(total), rateSub));
 
+			// Snapshots before version 2 have no usernames.
+			var names = snap.aggregate.usernames;
+			var legacy = 0;
+			var clientsSub = snap.clients.length === 0 ? 'idle right now' : 'in this snapshot';
+			if (names) {
+				clientsSub = Object.keys(names).sort().map(function (u) {
+					if (LEGACY_USERNAMES.indexOf(u) >= 0) legacy += names[u];
+					return u + ' ' + names[u];
+				}).join(' · ') || 'no allocations';
+			}
 			wrap.appendChild(
 				statTile(
 					'Active clients',
 					String(snap.clients.length),
-					snap.clients.length === 0 ? 'idle right now' : 'in this snapshot',
+					clientsSub,
+					legacy > 0 ? 'warning' : undefined,
 				),
 			);
 
@@ -1025,7 +1042,7 @@
 						el('span', { class: 'glyph', text: '···' }),
 						el('div', { text: 'No active clients in this snapshot.' }),
 						el('div', {
-							text: 'Run scripts/turn-report.js again while someone is connected to populate this table.',
+							text: 'Run scripts/gather-report.js again while someone is connected to populate this table.',
 							style: 'margin-top:4px;font-size:12px;',
 						}),
 					]),
@@ -1039,10 +1056,10 @@
 					el('th', { text: 'Client' }),
 					el('th', { text: 'Location' }),
 					el('th', { text: 'City' }),
+					el('th', { text: 'Username' }),
 					el('th', { text: 'Sessions' }),
 					el('th', { text: 'In', class: 'num' }),
 					el('th', { text: 'Out', class: 'num' }),
-					el('th', { text: 'Flags' }),
 				]),
 			]);
 			table.appendChild(thead);
@@ -1063,6 +1080,14 @@
 				tr.appendChild(geoTd);
 				tr.appendChild(el('td', { class: 'geo', text: (c.geo && c.geo.city) || '—' }));
 
+				var userTd = el('td');
+				(c.usernames || []).forEach(function (u) {
+					var legacy = LEGACY_USERNAMES.indexOf(u) >= 0;
+					userTd.appendChild(el('span', { class: legacy ? 'pill warn' : 'pill', text: u }));
+				});
+				if (!userTd.firstChild) userTd.appendChild(document.createTextNode('—'));
+				tr.appendChild(userTd);
+
 				var protos = {};
 				c.sessions.forEach(function (s) {
 					protos[s.proto] = (protos[s.proto] || 0) + 1;
@@ -1078,16 +1103,6 @@
 
 				tr.appendChild(el('td', { class: 'num', text: fmtBytes(c.bytes_in) }));
 				tr.appendChild(el('td', { class: 'num', text: fmtBytes(c.bytes_out) }));
-
-				var flagsTd = el('td');
-				if (c.abuse.naughty_listed) {
-					flagsTd.appendChild(el('span', { class: 'pill crit', text: 'blocked' }));
-				} else if (c.abuse.rst_meter_hits) {
-					flagsTd.appendChild(el('span', { class: 'pill warn', text: 'rst ×' + c.abuse.rst_meter_hits }));
-				} else {
-					flagsTd.appendChild(document.createTextNode('—'));
-				}
-				tr.appendChild(flagsTd);
 
 				tbody.appendChild(tr);
 			});
@@ -1161,7 +1176,7 @@
 					return JSON.parse(l);
 				});
 				if (snapshots.length === 0) {
-					throw new Error(REPORT_URL + ' has no snapshots yet -- run scripts/turn-report.js first');
+					throw new Error(REPORT_URL + ' has no snapshots yet -- run scripts/gather-report.js first');
 				}
 				REPORT = snapshots.slice(-LIMIT);
 				LOADED_AT = new Date().toISOString();

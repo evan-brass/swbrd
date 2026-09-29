@@ -385,6 +385,10 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 			);
 		}
 		Typ::Request(ReqMethod::Allocate) => {
+			// Tracks which iceServers credential clients are still configured with.
+			if let Parsed::Valid(user) = username {
+				info!(user, %mapped, "allocate");
+			}
 			msg.typ = Typ::Response(ResMethod::Allocated);
 			msg.length.get_mut().set(0);
 			add_mapped(msg);
