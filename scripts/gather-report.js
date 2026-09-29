@@ -1,13 +1,13 @@
-#!/usr/bin/env -S deno run --allow-run=ssh --allow-read=reports --allow-write=reports --allow-net=registry.npmjs.org
+#!/usr/bin/env -S deno run --allow-run=ssh --allow-write=reports
 // Snapshot who's using turn.evan-brass.net and how much they're moving, without the
 // `netstat -WnutS` + paste-each-IP-into-bgp.he.net routine.
 //
 //   ./scripts/turn-report.js                 # append one snapshot to reports/turn-report.jsonl
-//   ./scripts/turn-report.js --no-geoip       # skip the local GeoLite2 lookups
+//   ./scripts/turn-report.js --no-geoip       # skip the GeoLite2 lookups on turn
 //   ./scripts/turn-report.js --quiet          # only errors on stderr, no summary
 //
-// Run this from the repo root (the default --out/--geoip-dir paths, and the --allow-read/write
-// permissions above, are relative to it -- same assumption scripts/e2e.js makes about serving
+// Run this from the repo root (the default --out path, and the --allow-write permission above,
+// are relative to it -- same assumption scripts/e2e.js makes about serving
 // from ROOT).
 //
 // Pulls one bundle of read-only diagnostics over `ssh turn 'sudo -n sh -s'`:
@@ -16,12 +16,10 @@
 //   - the turn_acct per-client counters and santa's abuse-list sizes, both via `nft -j list`
 //   - aggregate rx/tx on the turnserver TUN device
 //   - systemd health for the four daemons
-// then resolves country/ASN for each client IP against local MaxMind GeoLite2 databases (never
-// sent off-box -- ip-api.com's free tier 403s requests from the VPS itself anyway) and appends one
+// then resolves country/city/ASN for each client IP with a second `ssh turn` that runs mmdblookup
+// against the MaxMind GeoLite2 databases geoipupdate keeps fresh in /var/lib/GeoIP (never sent to
+// a third party -- ip-api.com's free tier 403s requests from the VPS itself anyway) and appends one
 // JSON object to the report file.
-
-import { Reader } from 'npm:mmdb-lib@2.2.1';
-import { Buffer } from 'node:buffer';
 
 // ---------------------------------------------------------------- output
 
@@ -42,7 +40,7 @@ function die(message) {
 
 const opts = {
 	out: 'reports/turn-report.jsonl',
-	geoipDir: 'reports/geoip',
+	geoipDir: '/var/lib/GeoIP',
 	geoip: true,
 	quiet: false,
 };
@@ -82,22 +80,27 @@ echo ===HEALTH===
 systemctl show turnserver dtls-proxy ice-dissolve swbrd -p ActiveState,SubState,NRestarts,MemoryCurrent,CPUUsageNSec,TasksCurrent
 `;
 
-say('collecting from turn');
-const proc = new Deno.Command('ssh', {
-	args: ['turn.evan-brass.net', 'sudo -n sh -s'],
-	stdin: 'piped',
-	stdout: 'piped',
-	stderr: 'piped',
-}).spawn();
-{
+// Pipe `script` into `sh -s` on turn; resolves to {code, stdout, stderr} as text.
+async function remote(script, { sudo = false } = {}) {
+	const proc = new Deno.Command('ssh', {
+		args: ['turn.evan-brass.net', sudo ? 'sudo -n sh -s' : 'sh -s'],
+		stdin: 'piped',
+		stdout: 'piped',
+		stderr: 'piped',
+	}).spawn();
 	const w = proc.stdin.getWriter();
-	await w.write(new TextEncoder().encode(REMOTE_SCRIPT));
+	await w.write(new TextEncoder().encode(script));
 	await w.close();
+	const { code, stdout, stderr } = await proc.output();
+	const dec = new TextDecoder();
+	return { code, stdout: dec.decode(stdout), stderr: dec.decode(stderr) };
 }
-const { code, stdout, stderr } = await proc.output();
+
+say('collecting from turn');
+const { code, stdout, stderr } = await remote(REMOTE_SCRIPT, { sudo: true });
 if (code !== 0) {
 	die(
-		`ssh turn failed (${code}): ${new TextDecoder().decode(stderr).trim()}\n` +
+		`ssh turn failed (${code}): ${stderr.trim()}\n` +
 			`(if this is "No such file or directory" on turn_acct, deploy it first: ./scripts/dev.sh nft)`,
 	);
 }
@@ -107,7 +110,7 @@ if (code !== 0) {
 // properties into one (with later units silently overwriting earlier ones' values).
 const sections = {};
 {
-	const parts = new TextDecoder().decode(stdout).split(/^===(\w+)===\n/m);
+	const parts = stdout.split(/^===(\w+)===\n/m);
 	for (let i = 1; i < parts.length; i += 2) {
 		sections[parts[i]] = parts[i + 1] ?? '';
 	}
@@ -277,39 +280,99 @@ for (const raw of abuseSets.get('rst_meter') ?? []) {
 	if (clients.has(ip)) clients.get(ip).abuse.rst_meter_hits = packets;
 }
 
-// ---------------------------------------------------------------- geoip (local, offline)
+// ---------------------------------------------------------------- geoip (on turn, via mmdblookup)
+
+// mmdblookup prints each value as `  "United States" <utf8_string>` or `  15169 <uint32>`; the sed
+// keeps just the value, and every lookup comes back as one `ip<TAB>field<TAB>value` line (empty
+// value when the IP or path isn't in the database -- private ranges, say).
+const GEOIP_FIELDS = [
+	['country', 'GeoLite2-Country', 'country iso_code'],
+	['country_name', 'GeoLite2-Country', 'country names en'],
+	['registered_country', 'GeoLite2-Country', 'registered_country iso_code'],
+	[
+		'registered_country_name',
+		'GeoLite2-Country',
+		'registered_country names en',
+	],
+	['city', 'GeoLite2-City', 'city names en'],
+	['asn', 'GeoLite2-ASN', 'autonomous_system_number'],
+	['asn_name', 'GeoLite2-ASN', 'autonomous_system_organization'],
+];
+function geoipScript(dir, ips) {
+	const q = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
+	return String.raw`set -e
+db=${q(dir)}
+for f in GeoLite2-Country GeoLite2-City GeoLite2-ASN; do
+	[ -r "$db/$f.mmdb" ] || { echo "cannot read $db/$f.mmdb" >&2; exit 3; }
+done
+command -v mmdblookup >/dev/null || { echo 'mmdblookup not installed' >&2; exit 3; }
+q() {
+	v=$(mmdblookup --file "$db/$2.mmdb" --ip "$1" $3 2>/dev/null | sed -n 's/^ *\(.*\) <[a-z0-9_]*>$/\1/p' | head -n1)
+	printf '%s\t%s\t%s\n' "$1" "$4" "$v"
+}
+for ip in ${ips.join(' ')}; do
+${
+		GEOIP_FIELDS.map(([key, file, path]) =>
+			`	q "$ip" ${file} ${q(path)} ${key}`
+		).join('\n')
+	}
+done
+`;
+}
+
+function parseGeoipValue(raw) {
+	if (raw === '') return null;
+	if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+		return raw.slice(1, -1);
+	}
+	return /^\d+$/.test(raw) ? Number(raw) : raw;
+}
 
 let geoipStatus = 'disabled';
 if (opts.geoip) {
-	const countryPath = `${opts.geoipDir}/GeoLite2-Country.mmdb`;
-	const asnPath = `${opts.geoipDir}/GeoLite2-ASN.mmdb`;
-	try {
-		const countryReader = new Reader(
-			Buffer.from(Deno.readFileSync(countryPath)),
-		);
-		const asnReader = new Reader(Buffer.from(Deno.readFileSync(asnPath)));
-		for (const c of clients.values()) {
-			try {
-				const geo = countryReader.get(c.ip);
-				const asn = asnReader.get(c.ip);
-				const country = geo?.country ?? geo?.registered_country;
-				c.geo = {
-					country: country?.iso_code ?? null,
-					country_name: country?.names?.en ?? null,
-					asn: asn?.autonomous_system_number ?? null,
-					asn_name: asn?.autonomous_system_organization ?? null,
-				};
-			} catch {
-				// leave c.geo null for this one IP; not fatal
-			}
-		}
+	// Addresses come from ss/nft output and get spliced into a shell command line; refuse anything
+	// that isn't plainly an IP rather than trusting the parse above.
+	const ips = [...clients.keys()].filter((ip) => /^[0-9A-Fa-f:.]+$/.test(ip));
+	for (const ip of clients.keys()) {
+		if (!ips.includes(ip)) warn(`not geo-resolving odd-looking address: ${ip}`);
+	}
+	if (ips.length === 0) {
 		geoipStatus = 'ok';
-	} catch (e) {
-		warn(
-			`geoip unavailable (${e.message}) -- place GeoLite2-{Country,ASN}.mmdb in ` +
-				`${opts.geoipDir}/, or pass --no-geoip to silence this`,
-		);
-		geoipStatus = 'unavailable';
+	} else {
+		say(`resolving ${ips.length} address(es) on turn`);
+		const res = await remote(geoipScript(opts.geoipDir, ips));
+		if (res.code !== 0) {
+			warn(
+				`geoip unavailable (${
+					res.stderr.trim() || `ssh exited ${res.code}`
+				}) -- ` +
+					`check geoipupdate on turn, or pass --no-geoip to silence this`,
+			);
+			geoipStatus = 'unavailable';
+		} else {
+			const found = new Map();
+			for (const line of res.stdout.split('\n')) {
+				const [ip, key, raw] = line.split('\t');
+				if (raw === undefined) continue;
+				if (!found.has(ip)) found.set(ip, {});
+				found.get(ip)[key] = parseGeoipValue(raw);
+			}
+			for (const [ip, g] of found) {
+				const c = clients.get(ip);
+				if (!c) continue;
+				const [country, country_name] = g.country != null
+					? [g.country, g.country_name]
+					: [g.registered_country, g.registered_country_name];
+				c.geo = {
+					country: country ?? null,
+					country_name: country_name ?? null,
+					city: g.city ?? null,
+					asn: g.asn ?? null,
+					asn_name: g.asn_name ?? null,
+				};
+			}
+			geoipStatus = 'ok';
+		}
 	}
 }
 

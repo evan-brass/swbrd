@@ -1,3 +1,14 @@
+<!doctype html>
+<!--
+	TURN relay dashboard: reads reports/turn-report.jsonl (appended to by scripts/turn-report.js)
+	straight off the server. fetch() doesn't work from file://, so serve the repo root:
+
+		file-server        # then open http://localhost:4507/scripts/turn-dashboard.html
+
+	?report=<url> points it at a different JSONL file; ?limit=<n> caps how many snapshots it shows.
+-->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Relay Watch</title>
 <style>
 	:root {
@@ -555,13 +566,15 @@
 	<footer id="footer"></footer>
 </div>
 
-<script id="turn-report-data" type="application/json">__REPORT_DATA__</script>
 <script>
 	(function () {
 		'use strict';
 
-		var REPORT = JSON.parse(document.getElementById('turn-report-data').textContent);
-		var GENERATED_AT = '__GENERATED_AT__';
+		var params = new URLSearchParams(location.search);
+		var REPORT_URL = params.get('report') || './turn-report.jsonl';
+		var LIMIT = Number(params.get('limit')) || 200;
+		var REPORT = [];
+		var LOADED_AT;
 
 		// -------------------------------------------------------------- helpers
 
@@ -622,9 +635,29 @@
 			return e;
 		}
 
+		// IPv4 before IPv6, each ordered numerically rather than as strings (so 9.x < 10.x).
+		function ipKey(ip) {
+			if (ip.indexOf(':') < 0) {
+				return '4' + ip.split('.').map(function (o) {
+					return ('00' + o).slice(-3);
+				}).join('.');
+			}
+			var halves = ip.split('::');
+			var head = halves[0] ? halves[0].split(':') : [];
+			var tail = halves.length > 1 && halves[1] ? halves[1].split(':') : [];
+			var groups = head.concat(new Array(8 - head.length - tail.length + 1).join('0').split(''), tail);
+			return '6' + groups.map(function (g) {
+				return ('000' + g.toLowerCase()).slice(-4);
+			}).join(':');
+		}
+		function byIp(a, b) {
+			var ka = ipKey(a.ip), kb = ipKey(b.ip);
+			return ka < kb ? -1 : ka > kb ? 1 : 0;
+		}
+
 		// -------------------------------------------------------------- state
 
-		var selected = REPORT.length - 1;
+		var selected = -1;
 
 		function render() {
 			var snap = REPORT[selected];
@@ -1005,6 +1038,7 @@
 				el('tr', {}, [
 					el('th', { text: 'Client' }),
 					el('th', { text: 'Location' }),
+					el('th', { text: 'City' }),
 					el('th', { text: 'Sessions' }),
 					el('th', { text: 'In', class: 'num' }),
 					el('th', { text: 'Out', class: 'num' }),
@@ -1013,7 +1047,7 @@
 			]);
 			table.appendChild(thead);
 			var tbody = el('tbody');
-			snap.clients.forEach(function (c) {
+			snap.clients.slice().sort(byIp).forEach(function (c) {
 				var tr = el('tr');
 				tr.appendChild(el('td', { class: 'ip', text: c.ip }));
 
@@ -1027,6 +1061,7 @@
 					geoTd.appendChild(el('span', { class: 'geo', text: '—' }));
 				}
 				tr.appendChild(geoTd);
+				tr.appendChild(el('td', { class: 'geo', text: (c.geo && c.geo.city) || '—' }));
 
 				var protos = {};
 				c.sessions.forEach(function (s) {
@@ -1100,9 +1135,41 @@
 
 		function renderFooter() {
 			var f = document.getElementById('footer');
-			f.textContent = 'Generated ' + fmtTime(GENERATED_AT) + ' from reports/turn-report.jsonl · GeoIP resolved locally against MaxMind GeoLite2, never sent off-box.';
+			f.textContent = 'Loaded ' + fmtTime(LOADED_AT) + ' from ' + REPORT_URL + ' · GeoIP resolved on turn against MaxMind GeoLite2, never sent to a third party.';
 		}
 
-		render();
+		function renderError(message) {
+			var host = document.getElementById('clients');
+			host.innerHTML = '';
+			host.appendChild(
+				el('div', { class: 'empty' }, [
+					el('span', { class: 'glyph', text: '!' }),
+					el('div', { text: message }),
+				]),
+			);
+		}
+
+		fetch(REPORT_URL, { cache: 'no-store' })
+			.then(function (res) {
+				if (!res.ok) throw new Error(REPORT_URL + ': ' + res.status + ' ' + res.statusText);
+				return res.text();
+			})
+			.then(function (text) {
+				var snapshots = text.split('\n').filter(function (l) {
+					return l.trim().length > 0;
+				}).map(function (l) {
+					return JSON.parse(l);
+				});
+				if (snapshots.length === 0) {
+					throw new Error(REPORT_URL + ' has no snapshots yet -- run scripts/turn-report.js first');
+				}
+				REPORT = snapshots.slice(-LIMIT);
+				LOADED_AT = new Date().toISOString();
+				selected = REPORT.length - 1;
+				render();
+			})
+			.catch(function (e) {
+				renderError('Could not load the report: ' + e.message);
+			});
 	})();
 </script>
