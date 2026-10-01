@@ -17,26 +17,11 @@ pub mod known;
 mod parse;
 mod typ;
 
-pub struct Authkey {
-	pub opad: [u8; 64],
-	pub ipad: [u8; 64],
-}
-impl Authkey {
-	pub fn new(key: &[u8]) -> Self {
-		assert!(key.len() <= 64);
-		let mut ipad = [0x36; 64];
-		let mut opad = [0x5c; 64];
-		for (i, b) in key.iter().enumerate() {
-			ipad[i] ^= b;
-			opad[i] ^= b;
-		}
-		Self { ipad, opad }
-	}
-}
-
 #[repr(C)]
 #[derive(Debug, PartialEq, Eq, KnownLayout, TryFromBytes, IntoBytes, SplitAt)]
 pub struct Stun {
+	ipad: Cell<[u8; 64]>,
+	opad: Cell<[u8; 64]>,
 	pub typ: Typ,
 	#[doc(hidden)]
 	pub length: Cell<U16>,
@@ -44,7 +29,23 @@ pub struct Stun {
 	pub(crate) body: [[u8; 4]],
 }
 impl Stun {
+	pub const HEADROOM: usize = offset_of!(Self, typ);
 	pub const MAX_LENGTH: u16 = 0xff00;
+	pub fn set_key(&self, key: &[u8]) {
+		assert!(key.len() <= 64);
+		let mut ipad = [0x36; 64];
+		let mut opad = [0x5c; 64];
+		for (i, b) in key.iter().enumerate() {
+			ipad[i] ^= b;
+			opad[i] ^= b;
+		}
+		self.ipad.set(ipad);
+		self.opad.set(opad);
+	}
+	/// The length of the message on the wire: everything after the headroom
+	pub fn frame_length(&self) -> usize {
+		size_of_val(self.trim()) - Self::HEADROOM
+	}
 	pub fn trim(&self) -> &Self {
 		let length = self.length.get().get();
 		let offset = if length.is_multiple_of(4) {
@@ -60,7 +61,7 @@ impl Stun {
 	}
 	pub fn new(typ: Typ, buffer: &mut [u8]) -> Result<&mut Self, SizeError<&mut [u8], Self>> {
 		// Write valid bytes into the buffer before trying to read it as a &mut Stun
-		if buffer.len() >= 20 {
+		if buffer.len() >= (Self::HEADROOM + 20) {
 			// This is less then ideal.  1.8 billion slice indexes instead of 3 raw pointers... sux
 			typ.write_to(&mut buffer[offset_of!(Self, typ)..][..size_of_val(&typ)])
 				.unwrap();

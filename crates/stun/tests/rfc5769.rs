@@ -9,6 +9,13 @@ use zerocopy::{
 	network_endian::{U16, U32, U64},
 };
 
+/// A buffer holding `frame` behind the headroom that `Stun` keeps its key in
+fn with_headroom(frame: &[u8]) -> Vec<u8> {
+	let mut buffer = vec![0; Stun::HEADROOM];
+	buffer.extend_from_slice(frame);
+	buffer
+}
+
 /// 2.1.  Sample Request
 ///    This request uses the following parameters:
 ///    Software name:  "STUN test client" (without quotes)
@@ -46,12 +53,12 @@ pub const VECTOR_2_1: &[u8] = &[
 
 #[test]
 fn vector_2_1_decode() {
-	let mut buffer = Vec::from(VECTOR_2_1);
+	let mut buffer = with_headroom(VECTOR_2_1);
 
 	let msg = Stun::try_mut_from_bytes(&mut buffer).unwrap();
 	assert_eq!(msg.typ, Typ::Request(ReqMethod::Bind));
 
-	let authkey = Authkey::new(b"VOkJxbRl1RmTxUk/WvJxBt");
+	msg.set_key(b"VOkJxbRl1RmTxUk/WvJxBt");
 	msg.length.set(U16::new(0));
 
 	let mut software = Parsed::NotPresent;
@@ -69,7 +76,7 @@ fn vector_2_1_decode() {
 	while let Some((prefix, attr)) = attrs.next() {
 		match attr.typ {
 			known::MESSAGE_INTEGRITY => {
-				assert_eq!(prefix.expected_message_integrity(&authkey), attr.value);
+				assert_eq!(prefix.expected_message_integrity(), attr.value);
 				break;
 			}
 			_ => panic!("Unexpected attribute"),
@@ -85,7 +92,7 @@ fn vector_2_1_decode() {
 
 #[test]
 fn vector_2_1_encode() {
-	let mut buffer = vec![0x20; size_of_val(VECTOR_2_1)];
+	let mut buffer = vec![0x20; Stun::HEADROOM + size_of_val(VECTOR_2_1)];
 	let msg = Stun::new(Typ::Request(ReqMethod::Bind), &mut buffer).unwrap();
 	msg.txid = Txid::Magic {
 		id: [
@@ -93,18 +100,18 @@ fn vector_2_1_encode() {
 		],
 	};
 
-	let authkey = Authkey::new(b"VOkJxbRl1RmTxUk/WvJxBt");
+	msg.set_key(b"VOkJxbRl1RmTxUk/WvJxBt");
 	msg.append_val(known::SOFTWARE, "STUN test client");
 	msg.append_val(known::PRIORITY, &U32::new(0x6e0001ff));
 	msg.append_val(known::ICE_CONTROLLED, &U64::new(0x932ff9b151263b36));
 	msg.append_val(known::USERNAME, "evtj:h6vY");
 	msg.append_val(
 		known::MESSAGE_INTEGRITY,
-		&msg.trim().expected_message_integrity(&authkey),
+		&msg.trim().expected_message_integrity(),
 	);
 	msg.append_val(known::FINGERPRINT, &msg.trim().expected_fingerprint());
 
-	assert_eq!(&buffer, VECTOR_2_1);
+	assert_eq!(&buffer[Stun::HEADROOM..], VECTOR_2_1);
 }
 
 /// 2.2.  Sample IPv4 Response
@@ -137,12 +144,12 @@ pub const VECTOR_2_2: &[u8] = &[
 
 #[test]
 fn vector_2_2_decode() {
-	let mut buffer = Vec::from(VECTOR_2_2);
+	let mut buffer = with_headroom(VECTOR_2_2);
 
 	let msg = Stun::try_mut_from_bytes(&mut buffer).unwrap();
 	assert_eq!(msg.typ, Typ::Response(ResMethod::Bound));
 
-	let authkey = Authkey::new(b"VOkJxbRl1RmTxUk/WvJxBt");
+	msg.set_key(b"VOkJxbRl1RmTxUk/WvJxBt");
 	msg.length.set(U16::new(0));
 
 	let mut software = Parsed::NotPresent;
@@ -154,7 +161,7 @@ fn vector_2_2_decode() {
 	while let Some((prefix, attr)) = attrs.next() {
 		match attr.typ {
 			known::MESSAGE_INTEGRITY => {
-				assert_eq!(prefix.expected_message_integrity(&authkey), attr.value);
+				assert_eq!(prefix.expected_message_integrity(), attr.value);
 				break;
 			}
 			_ => panic!("Unexpected attribute"),
@@ -173,7 +180,7 @@ fn vector_2_2_decode() {
 
 #[test]
 fn vector_2_2_encode() {
-	let mut buffer = vec![0x20; size_of_val(VECTOR_2_2)];
+	let mut buffer = vec![0x20; Stun::HEADROOM + size_of_val(VECTOR_2_2)];
 	let msg = Stun::new(Typ::Response(ResMethod::Bound), &mut buffer).unwrap();
 	msg.txid = Txid::Magic {
 		id: [
@@ -181,7 +188,7 @@ fn vector_2_2_encode() {
 		],
 	};
 
-	let authkey = Authkey::new(b"VOkJxbRl1RmTxUk/WvJxBt");
+	msg.set_key(b"VOkJxbRl1RmTxUk/WvJxBt");
 	msg.append_val(known::SOFTWARE, "test vector");
 	msg.append_val(
 		known::XOR_MAPPED_ADDRESS,
@@ -189,11 +196,11 @@ fn vector_2_2_encode() {
 	);
 	msg.append_val(
 		known::MESSAGE_INTEGRITY,
-		&msg.trim().expected_message_integrity(&authkey),
+		&msg.trim().expected_message_integrity(),
 	);
 	msg.append_val(known::FINGERPRINT, &msg.trim().expected_fingerprint());
 
-	assert_eq!(&buffer, VECTOR_2_2);
+	assert_eq!(&buffer[Stun::HEADROOM..], VECTOR_2_2);
 }
 
 /// 2.3.  Sample IPv6 Response
@@ -234,7 +241,7 @@ pub const VECTOR_2_3: &[u8] = &[
 /// crash the server.
 #[test]
 fn truncated_attribute_does_not_panic() {
-	let mut buffer = vec![
+	let mut buffer = with_headroom(&[
 		0x00, 0x01, 0x00, 0x00, //    Request type and message length (unused by the parser)
 		0x21, 0x12, 0xa4, 0x42, //    Magic cookie
 		0xb7, 0xe7, 0xa7, 0x01, // }
@@ -243,7 +250,7 @@ fn truncated_attribute_does_not_panic() {
 		0x00, 0x06, 0x00, 0x64, //    USERNAME attribute header claiming a 100 byte value
 		//                            (well within the protocol max, but...)
 		0x65, 0x76, 0x74, 0x6a, //    ...only 4 bytes actually follow
-	];
+	]);
 
 	let msg = Stun::try_mut_from_bytes(&mut buffer).unwrap();
 	msg.length.set(U16::new(0));

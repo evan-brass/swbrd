@@ -1,16 +1,15 @@
 #![allow(unused)]
 #[cfg(feature = "sha1")]
-use crate::Authkey;
 use crate::Stun;
 use zerocopy::{IntoBytes, network_endian::U32};
 
 impl Stun {
 	#[cfg(feature = "sha1")]
-	pub fn expected_message_integrity(&self, authkey: &Authkey) -> [u8; 20] {
+	pub fn expected_message_integrity(&self) -> [u8; 20] {
 		use sha1::{Digest, Sha1};
 		// This is just a manual HMAC
 		let mut hash1 = Sha1::new();
-		hash1.update(authkey.ipad);
+		hash1.update(self.ipad.get());
 		hash1.update(self.typ.as_bytes());
 		hash1.update(u16::to_be_bytes(size_of_val(&self.body) as u16 + 24));
 		hash1.update(self.txid.as_bytes());
@@ -19,7 +18,7 @@ impl Stun {
 		let sum1 = hash1.finalize().0;
 
 		let mut hash2 = Sha1::new();
-		hash2.update(authkey.opad);
+		hash2.update(self.opad.get());
 		hash2.update(sum1);
 
 		hash2.finalize().0

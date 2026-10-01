@@ -582,6 +582,11 @@
 		// iceServers usernames being retired: flagged wherever they show up.
 		var LEGACY_USERNAMES = ['guest'];
 
+		// turns-sni.log names, minus the zone; 'udp' / 'tcp?' / '(no sni)' pass through.
+		function shortDomain(d) {
+			return d.replace(/\.evan-brass\.net$/, '');
+		}
+
 		// -------------------------------------------------------------- helpers
 
 		function fmtBytes(n) {
@@ -761,6 +766,20 @@
 					legacy > 0 ? 'warning' : undefined,
 				),
 			);
+
+			// Snapshots before version 3 have no domains.
+			var ud = snap.aggregate.user_domains;
+			if (ud) {
+				var parts = [];
+				Object.keys(ud).sort().forEach(function (u) {
+					Object.keys(ud[u]).sort().forEach(function (d) {
+						parts.push(u + '@' + shortDomain(d) + ' ' + ud[u][d]);
+					});
+				});
+				wrap.appendChild(
+					statTile('Username × domain', String(parts.length), parts.join(' · ') || 'no allocations'),
+				);
+			}
 
 			var units = Object.keys(snap.health);
 			var up = units.filter(function (u) {
@@ -1057,6 +1076,7 @@
 					el('th', { text: 'Location' }),
 					el('th', { text: 'City' }),
 					el('th', { text: 'Username' }),
+					el('th', { text: 'Domain' }),
 					el('th', { text: 'Sessions' }),
 					el('th', { text: 'In', class: 'num' }),
 					el('th', { text: 'Out', class: 'num' }),
@@ -1087,6 +1107,13 @@
 				});
 				if (!userTd.firstChild) userTd.appendChild(document.createTextNode('—'));
 				tr.appendChild(userTd);
+
+				var domainTd = el('td');
+				(c.domains || []).forEach(function (d) {
+					domainTd.appendChild(el('span', { class: 'pill', text: shortDomain(d) }));
+				});
+				if (!domainTd.firstChild) domainTd.appendChild(document.createTextNode('—'));
+				tr.appendChild(domainTd);
 
 				var protos = {};
 				c.sessions.forEach(function (s) {

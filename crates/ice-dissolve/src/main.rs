@@ -3,7 +3,7 @@ use std::net::{Ipv6Addr, SocketAddrV6};
 use eyre::Result;
 
 use common::{Packet, read_network, write_network_udp};
-use stun::{Authkey, Typ, ReqMethod, ResMethod, Stun, addr::Addr6, known};
+use stun::{ReqMethod, ResMethod, Stun, Typ, addr::Addr6, known};
 use tun_rs::DeviceBuilder;
 use zerocopy::TryFromBytes;
 
@@ -24,12 +24,13 @@ fn main() -> Result<Never> {
 	let mut buffer = vec![0; 4096];
 
 	// Write the ICE password into the buffer
-	let authkey = Authkey::new(b"the/ice/password/constant");
+	let tmp = Stun::new(Typ::Request(ReqMethod::Bind), &mut buffer).unwrap();
+	tmp.set_key(b"the/ice/password/constant");
 
 	loop {
 		let Packet::Udp { ip, udp } = read_network(
 			&network,
-			&mut buffer,
+			&mut buffer[Stun::HEADROOM..],
 			&Ipv6Addr::UNSPECIFIED, /* ICE Dissolve can't emit ICMP errors because our firewall rules only redirect UDP packets to this interface. */
 		)?
 		else {
@@ -49,11 +50,11 @@ fn main() -> Result<Never> {
 		msg.append_val(known::XOR_MAPPED_ADDRESS, &mapped);
 		msg.append_val(
 			known::MESSAGE_INTEGRITY,
-			&msg.trim().expected_message_integrity(&authkey),
+			&msg.trim().expected_message_integrity(),
 		);
 		msg.append_val(known::FINGERPRINT, &msg.trim().expected_fingerprint());
 		let end = size_of_val(msg.trim());
-		let frame = &buffer[..end];
+		let frame = &buffer[Stun::HEADROOM..end];
 
 		let _ = write_network_udp(
 			&network,

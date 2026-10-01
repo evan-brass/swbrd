@@ -19,11 +19,10 @@ use std::{
 	ops::RangeInclusive,
 	os::fd::{AsFd, AsRawFd},
 	rc::Rc,
-	sync::LazyLock,
 	time::{Duration, Instant},
 };
 use stun::{
-	Authkey, Parse, Parsed, ReqMethod, ResMethod, Stun, Txid, Typ,
+	Parse, Parsed, ReqMethod, ResMethod, Stun, Txid, Typ,
 	addr::{Addr4, Addr6, Xor},
 	known,
 };
@@ -42,12 +41,6 @@ use common::{
 };
 
 mod nonce;
-
-/// md5('user:none:password')
-static USER_KEY: LazyLock<Authkey> =
-	LazyLock::new(|| Authkey::new(md5::compute(b"user:none:password").as_slice()));
-static GUEST_KEY: LazyLock<Authkey> =
-	LazyLock::new(|| Authkey::new(md5::compute(b"guest:none:password").as_slice()));
 
 enum Conn {
 	Udp(UdpSocket),
@@ -75,7 +68,7 @@ impl Conn {
 		match self {
 			Self::Udp(udp) => {
 				let retry = Error::new(ErrorKind::Interrupted, "");
-				let len = udp.recv(buffer)?;
+				let len = udp.recv(&mut buffer[Stun::HEADROOM..])?;
 				if len < 20 {
 					return Err(retry);
 				}
@@ -89,20 +82,20 @@ impl Conn {
 				// Our tcp streams are blocking, but we only want to block when sending frames or doing consuming reads
 				let available = nix::sys::socket::recv(
 					tcp.as_raw_fd(),
-					buffer,
+					&mut buffer[Stun::HEADROOM..],
 					MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT,
 				)?;
 				if available < 20 {
 					return Err(blocked);
 				}
 				let msg = Stun::try_mut_from_bytes(buffer).map_err(|_| invalid)?;
-				let expected = size_of_val(msg.trim());
+				let expected = msg.frame_length();
 				// TODO: msg.trim() doesn't expose errors.  Should check if length is unaligned or is too big for buffer.
 				if available < expected {
 					return Err(blocked);
 				}
 				(&*tcp)
-					.read_exact(&mut buffer[..expected])
+					.read_exact(&mut buffer[Stun::HEADROOM..][..expected])
 					.expect("Read after peek failed");
 				Ok(Stun::try_mut_from_bytes(buffer).expect("Parse after read failed"))
 			}
@@ -264,7 +257,7 @@ enum Action {
 	/// Stateless Refresh (if received over an established socket: respond, generate new timeout, push_back client)
 	Refresh(usize),
 	/// Nonce+Integrity were valid, proceed with allocation and return the XOR-RELAYED-ADDRESS once you have it
-	Allocate(&'static Authkey),
+	Allocate,
 	/// Refresh lifetime=0
 	Close,
 }
@@ -283,7 +276,7 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 	let mut realm = Parsed::NotPresent;
 	let mut nonce = Parsed::NotPresent;
 	let mut transport = Parsed::NotPresent;
-	let mut integrity = None;
+	let mut integrity = false;
 
 	let attrs = msg
 		.trim()
@@ -303,19 +296,16 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 	for (prefix, attr) in attrs {
 		match attr.typ {
 			known::MESSAGE_INTEGRITY => {
-				integrity = match username {
-					Parsed::Valid("guest")
-						if attr.value == prefix.expected_message_integrity(&GUEST_KEY) =>
-					{
-						Some(&GUEST_KEY)
-					}
-					Parsed::Valid("user")
-						if attr.value == prefix.expected_message_integrity(&USER_KEY) =>
-					{
-						Some(&USER_KEY)
-					}
-					_ => None,
+				// Accept any username as long as the password is password
+				let Parsed::Valid(username) = username else {
+					break;
 				};
+				let mut ctx = md5::Context::new();
+				ctx.consume(username);
+				ctx.consume(b":none:password");
+				let key = ctx.finalize();
+				msg.set_key(key.as_bytes());
+				integrity = attr.value == prefix.expected_message_integrity();
 				break;
 			}
 			_ if attr.is_optional() => {}
@@ -347,7 +337,9 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 	};
 
 	match msg.typ {
-		Typ::Response(_) | Typ::Request(ReqMethod::Recv) | Typ::Request(ReqMethod::Send) => return Action::Drop,
+		Typ::Response(_) | Typ::Request(ReqMethod::Recv) | Typ::Request(ReqMethod::Send) => {
+			return Action::Drop;
+		}
 
 		Typ::Request(ReqMethod::Allocate) if !unk.is_empty() => {
 			msg.typ = Typ::Response(ResMethod::NotAllocated);
@@ -365,13 +357,13 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 		// this client.  Unsigned — we have no key to sign with.
 		// Only methods that have an error variant: anything else would panic in to_err.
 		Typ::Request(method)
-			if integrity.is_none()
+			if !integrity
 				|| realm != Parsed::Valid("none")
 				|| !crate::nonce::verify_nonce(&nonce, &mapped) =>
 		{
 			msg.typ = Typ::Response(method.to_err());
 			msg.length.get_mut().set(0);
-			if integrity.is_none() {
+			if !integrity {
 				msg.append_val(known::ERROR_CODE, &[0u8, 0, 4, 1]);
 			} else {
 				msg.append_val(known::ERROR_CODE, &[0u8, 0, 4, 38]);
@@ -393,7 +385,7 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 			msg.length.get_mut().set(0);
 			add_mapped(msg);
 			msg.append_val(known::LIFETIME, &lifetime);
-			return Action::Allocate(integrity.unwrap());
+			return Action::Allocate;
 		}
 		// Close notification: tear the allocation down.
 		Typ::Request(ReqMethod::Refresh) if lifetime.get() == 0 => return Action::Close,
@@ -403,7 +395,7 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 			msg.append_val(known::LIFETIME, &lifetime);
 			msg.append_val(
 				known::MESSAGE_INTEGRITY,
-				&msg.trim().expected_message_integrity(integrity.unwrap()),
+				&msg.trim().expected_message_integrity(),
 			);
 			return Action::Refresh(size_of_val(msg.trim()));
 		}
@@ -429,10 +421,10 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 		}
 	}
 
-	if let Some(authkey) = integrity {
+	if integrity {
 		msg.append_val(
 			known::MESSAGE_INTEGRITY,
-			&msg.trim().expected_message_integrity(authkey),
+			&msg.trim().expected_message_integrity(),
 		);
 	}
 	Action::Reply(size_of_val(msg.trim()))
@@ -531,7 +523,7 @@ pub fn main() -> Result<Never> {
 				},
 				Err(UDP) => loop {
 					let mut control_buffer = [0; nix::sys::socket::cmsg_space::<in6_pktinfo>()];
-					let mut iovs = [IoSliceMut::new(&mut buffer)];
+					let mut iovs = [IoSliceMut::new(&mut buffer[Stun::HEADROOM..])];
 					let msg = match nix::sys::socket::recvmsg::<SockaddrIn6>(
 						udp.as_raw_fd(),
 						&mut iovs,
@@ -561,7 +553,7 @@ pub fn main() -> Result<Never> {
 						continue;
 					};
 					// Verify the expected length of the STUN message against the received datagram
-					if size_of_val(msg.trim()) != len {
+					if msg.frame_length() != len {
 						continue;
 					}
 
@@ -571,7 +563,7 @@ pub fn main() -> Result<Never> {
 							continue;
 						}
 						Action::Reply(end) => end,
-						Action::Allocate(authkey) => {
+						Action::Allocate => {
 							let local = SockAddr::from(SocketAddrV6::new(
 								Ipv6Addr::from_octets(local.ipi6_addr.s6_addr),
 								3478,
@@ -626,7 +618,7 @@ pub fn main() -> Result<Never> {
 							msg.append_val(known::XOR_RELAYED_ADDRESS, &xor_relayed);
 							msg.append_val(
 								known::MESSAGE_INTEGRITY,
-								&msg.trim().expected_message_integrity(authkey),
+								&msg.trim().expected_message_integrity(),
 							);
 							size_of_val(msg.trim())
 						}
@@ -634,7 +626,7 @@ pub fn main() -> Result<Never> {
 
 					// Send the reply/allocated message
 					let sender = SockAddr::from(mapped);
-					let iov = [IoSlice::new(&buffer[..end])];
+					let iov = [IoSlice::new(&buffer[Stun::HEADROOM..end])];
 					let msg = MsgHdr::new()
 						.with_buffers(&iov)
 						// Reuse the control buffer since it already has the local address in it
@@ -647,10 +639,13 @@ pub fn main() -> Result<Never> {
 					};
 				},
 				Err(TUN) => loop {
+					// On the wire: STUN header + XOR-PEER-ADDRESS (IPv6) + DATA attribute header
 					const TURN_DATA_OVERHEAD: usize = 20 + 24 + 4;
+					// In the buffer: the key pads come first, and aren't sent
+					const DATA_OFFSET: usize = Stun::HEADROOM + TURN_DATA_OVERHEAD;
 					let packet = match read_network(
 						&network,
-						&mut buffer[TURN_DATA_OVERHEAD..],
+						&mut buffer[DATA_OFFSET..],
 						&args.router,
 					) {
 						Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -716,7 +711,7 @@ pub fn main() -> Result<Never> {
 					// UDP/ICMP for existant client
 					if let Some(client) = cursor.get() {
 						let end = size_of_val(msg.trim());
-						match client.conn.maybe_send_frame(&buffer[..end]) {
+						match client.conn.maybe_send_frame(&buffer[Stun::HEADROOM..end]) {
 							Ok(_) => {}
 							// Client path can't carry the relayed Data indication: tell the
 							// peer to send less (ICMPv6 Packet Too Big).
@@ -762,7 +757,7 @@ pub fn main() -> Result<Never> {
 									udp.as_bytes(),
 									// The UDP payload was untouched when writing the TURN data indication above.
 									// However, don't use end (size_of_val(msg.trim())) here since the STUN message may include padding bytes that follow after the original UDP payload:
-									&buffer[TURN_DATA_OVERHEAD..][..datagram_length],
+									&buffer[DATA_OFFSET..][..datagram_length],
 								);
 							}
 							Err(_) => {}
@@ -779,7 +774,7 @@ pub fn main() -> Result<Never> {
 							0,
 							ip,
 							udp.as_bytes(),
-							&buffer[48..][..datalen],
+							&buffer[DATA_OFFSET..][..datalen],
 						);
 					}
 				},
@@ -835,7 +830,7 @@ pub fn main() -> Result<Never> {
 							server.remove_client(client)?;
 							break;
 						}
-						Action::Allocate(authkey) => {
+						Action::Allocate => {
 							// Allocate received over a connected socket (likely TCP, though could be retransmission hitting a newly connected UDP socket)
 							let xor_relayed =
 								Addr6::new(*client.relayed.ip(), client.relayed.port())
@@ -843,7 +838,7 @@ pub fn main() -> Result<Never> {
 							msg.append_val(known::XOR_RELAYED_ADDRESS, &xor_relayed);
 							msg.append_val(
 								known::MESSAGE_INTEGRITY,
-								&msg.trim().expected_message_integrity(authkey),
+								&msg.trim().expected_message_integrity(),
 							);
 							size_of_val(msg.trim())
 						}
@@ -861,7 +856,7 @@ pub fn main() -> Result<Never> {
 						}
 					};
 
-					match client.conn.maybe_send_frame(&buffer[..end]) {
+					match client.conn.maybe_send_frame(&buffer[Stun::HEADROOM..end]) {
 						Err(e) if e.kind() == ErrorKind::Interrupted => continue,
 						Err(e) if e.kind() == ErrorKind::WouldBlock => break,
 						Ok(_) => continue,
@@ -895,7 +890,7 @@ pub fn main() -> Result<Never> {
 				let msg = Stun::new(Typ::Request(ReqMethod::Bind), &mut buffer).unwrap();
 				let end = size_of_val(msg.trim());
 				client.keepalives.update(|v| v + 1);
-				match client.conn.maybe_send_frame(&buffer[..end]) {
+				match client.conn.maybe_send_frame(&buffer[Stun::HEADROOM..end]) {
 					Err(e) if e.kind() == ErrorKind::Interrupted => {}
 					Err(e) if e.kind() == ErrorKind::WouldBlock => {}
 					Ok(_) => {}

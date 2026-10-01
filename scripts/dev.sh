@@ -13,7 +13,7 @@
 # kept for skipping the packaging round trip, and it is what the box ran before `migrate`.
 set -eu
 
-VM=192.168.64.3            # Debian VM: the only place the daemons compile
+VM=${SWBRD_VM:-192.168.64.3}  # Debian VM: the only place the daemons compile (its DHCP address moves)
 VM_DIR=share/src/swbrd     # the same tree as this repo, shared over virtiofs...
 MAC_DIR=$HOME/src/swbrd    # ...mounted here on this side
 VPS=turn.evan-brass.net    # turn.evan-brass.net, reached as user `evan` with passwordless sudo
