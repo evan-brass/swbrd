@@ -24,6 +24,7 @@ use std::{
 use stun::{
 	Parse, Parsed, ReqMethod, ResMethod, Stun, Txid, Typ,
 	addr::{Addr4, Addr6, Xor},
+	error::{ClientErr, ErrorCode},
 	known,
 };
 use tracing::{info, trace, warn};
@@ -364,9 +365,15 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 			msg.typ = Typ::Response(method.to_err());
 			msg.length.get_mut().set(0);
 			if !integrity {
-				msg.append_val(known::ERROR_CODE, &[0u8, 0, 4, 1]);
+				msg.append_val(
+					known::ERROR_CODE,
+					&ErrorCode::new(ClientErr::Unauthenticated.into(), *b""),
+				);
 			} else {
-				msg.append_val(known::ERROR_CODE, &[0u8, 0, 4, 38]);
+				msg.append_val(
+					known::ERROR_CODE,
+					&ErrorCode::new(ClientErr::StaleNonce.into(), *b""),
+				);
 			}
 			msg.append_val(known::REALM, "none");
 			// TODO: For Client's, this is the peer_addr on the socket, but for the unconnected UDP (which I haven't worked through yet) this would come from recv_from stuff.
@@ -417,7 +424,10 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 		Typ::Request(ReqMethod::AssignChannel) => {
 			msg.typ = Typ::Response(ResMethod::ChannelNotAssigned);
 			msg.length.get_mut().set(0);
-			msg.append_val(known::ERROR_CODE, &[0u8, 0, 4, 38]);
+			msg.append_val(
+				known::ERROR_CODE,
+				&ErrorCode::new(ClientErr::StaleNonce.into(), *b"channels unsupported"),
+			);
 		}
 	}
 

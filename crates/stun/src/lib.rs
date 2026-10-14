@@ -12,6 +12,7 @@ pub use crate::typ::*;
 
 pub mod addr;
 mod encode;
+pub mod error;
 mod integrity;
 pub mod known;
 mod parse;
