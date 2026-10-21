@@ -75,13 +75,25 @@ impl<
 	}
 }
 
-impl<'i> Iterator for &'i Stun {
-	type Item = (Self, &'i Attr);
-	fn next(&mut self) -> Option<(Self, &'i Attr)> {
-		let offset = self.length.get().get();
+pub struct StunAttrs<'i> {
+	inner: &'i Stun,
+}
+impl<'i> IntoIterator for &'i Stun {
+	type IntoIter = StunAttrs<'i>;
+	type Item = (&'i Stun, &'i Attr);
+	fn into_iter(self) -> Self::IntoIter {
+		let inner = self.trim();
+		inner.length.set(U16::new(0));
+		StunAttrs { inner }
+	}
+}
+impl<'i> Iterator for StunAttrs<'i> {
+	type Item = (&'i Stun, &'i Attr);
+	fn next(&mut self) -> Option<(&'i Stun, &'i Attr)> {
+		let offset = self.inner.length.get().get();
 		let max_attr_length = Attr::MAX_LENGTH.checked_sub(offset)?;
 
-		let (prefix, rest) = self.split_at(offset as usize >> 2)?.via_into_bytes();
+		let (prefix, rest) = self.inner.split_at(offset as usize >> 2)?.via_into_bytes();
 		let attr = Attr::ref_from_bytes(rest.as_flattened()).ok()?;
 		let attr_len = attr.length.get();
 		if attr_len > max_attr_length {
@@ -97,7 +109,7 @@ impl<'i> Iterator for &'i Stun {
 
 		// Increment past this attribute
 		let new_len = (offset + 4 + attr_len + 3) & !3;
-		self.length.set(U16::new(new_len));
+		self.inner.length.set(U16::new(new_len));
 
 		Some((prefix, attr))
 	}

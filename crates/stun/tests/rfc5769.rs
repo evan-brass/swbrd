@@ -6,7 +6,7 @@ use stun::{
 };
 use zerocopy::{
 	TryFromBytes,
-	network_endian::{U16, U32, U64},
+	network_endian::{U32, U64},
 };
 
 /// A buffer holding `frame` behind the headroom that `Stun` keeps its key in
@@ -59,7 +59,6 @@ fn vector_2_1_decode() {
 	assert_eq!(msg.typ, Request::Bind.into());
 
 	msg.set_key(b"VOkJxbRl1RmTxUk/WvJxBt");
-	msg.length.set(U16::new(0));
 
 	let mut software = Parsed::NotPresent;
 	let mut priority = Parsed::NotPresent;
@@ -68,6 +67,7 @@ fn vector_2_1_decode() {
 	let mut username = Parsed::NotPresent;
 
 	let mut attrs = msg
+		.into_iter()
 		.parse::<{ known::SOFTWARE }, str>(&mut software)
 		.parse::<{ known::PRIORITY }, U32>(&mut priority)
 		.parse::<{ known::ICE_CONTROLLED }, U64>(&mut ice_controlled)
@@ -148,12 +148,12 @@ fn vector_2_2_decode() {
 	assert_eq!(msg.typ, Response::Bound.into());
 
 	msg.set_key(b"VOkJxbRl1RmTxUk/WvJxBt");
-	msg.length.set(U16::new(0));
 
 	let mut software = Parsed::NotPresent;
 	let mut mapped = Parsed::NotPresent;
 
 	let mut attrs = msg
+		.into_iter()
 		.parse::<{ known::SOFTWARE }, str>(&mut software)
 		.parse::<{ known::XOR_MAPPED_ADDRESS }, Addr4<Xor>>(&mut mapped);
 	while let Some((prefix, attr)) = attrs.next() {
@@ -249,10 +249,11 @@ fn truncated_attribute_does_not_panic() {
 	]);
 
 	let msg = Stun::try_mut_from_bytes(&mut buffer).unwrap();
-	msg.length.set(U16::new(0));
 
 	let mut username = Parsed::NotPresent;
-	let mut attrs = msg.parse::<{ known::USERNAME }, str>(&mut username);
+	let mut attrs = msg
+		.into_iter()
+		.parse::<{ known::USERNAME }, str>(&mut username);
 
 	// Must terminate the iteration cleanly rather than panicking.
 	assert!(attrs.next().is_none());

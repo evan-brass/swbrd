@@ -30,10 +30,7 @@ use stun::{
 use tracing::{info, trace, warn};
 use tracing_subscriber::EnvFilter;
 use tun_rs::DeviceBuilder;
-use zerocopy::{
-	IntoBytes, TryFromBytes,
-	network_endian::{U16, U32},
-};
+use zerocopy::{IntoBytes, TryFromBytes, network_endian::U32};
 
 use common::{
 	Ip6, Packet, Udp,
@@ -280,7 +277,7 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 	let mut integrity = false;
 
 	let attrs = msg
-		.trim()
+		.into_iter()
 		.parse::<{ known::USERNAME }, str>(&mut username)
 		.parse::<{ known::SOFTWARE }, str>(&mut software)
 		.parse::<{ known::CHANNEL_NUMBER }, [u8; 4]>(&mut channel)
@@ -292,7 +289,6 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 		.parse::<{ known::REQUESTED_TRANSPORT }, [u8; 4]>(&mut transport);
 
 	let mut unk = Vec::new();
-	msg.length.set(U16::new(0));
 
 	for (prefix, attr) in attrs {
 		match attr.typ {
@@ -815,11 +811,10 @@ pub fn main() -> Result<Never> {
 						let mut data = Parsed::NotPresent;
 
 						let mut attrs = msg
-							.trim()
+							.into_iter()
 							.parse::<{ known::XOR_PEER_ADDRESS }, Addr6<Xor>>(&mut peer)
 							.parse::<{ known::DATA }, [u8]>(&mut data)
 							.filter(|(_, a)| !a.is_optional());
-						msg.length.set(U16::new(0));
 						// Ensure that there are no unknown attributes (but no need to collect them into unk, since we can't respond to an indication anyway)
 						let None = attrs.next() else { continue };
 
