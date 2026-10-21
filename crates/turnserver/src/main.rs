@@ -22,7 +22,7 @@ use std::{
 	time::{Duration, Instant},
 };
 use stun::{
-	Parse, Parsed, ReqMethod, ResMethod, Stun, Txid, Typ,
+	Class, Parse, Parsed, Request, Response, Stun, Txid,
 	addr::{Addr4, Addr6, Xor},
 	error::{ClientErr, ErrorCode},
 	known,
@@ -263,8 +263,8 @@ enum Action {
 	Close,
 }
 fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
-	let proto_confusion = Txid::Magic { id: [0; 12] };
-	if msg.txid == proto_confusion {
+	// All zero txid is perhaps protocol confusion
+	if msg.txid == Txid::Magic([0; 12]) {
 		return Action::Drop;
 	}
 
@@ -338,31 +338,32 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 	};
 
 	match msg.typ {
-		Typ::Response(_) | Typ::Request(ReqMethod::Recv) | Typ::Request(ReqMethod::Send) => {
-			return Action::Drop;
-		}
+		// We're a server, drop all responses
+		Class::Res(_) => return Action::Drop,
+		// Drop all indications (They must be handled earlier)
+		Class::Req(r) if r.is_indication() => return Action::Drop,
 
-		Typ::Request(ReqMethod::Allocate) if !unk.is_empty() => {
-			msg.typ = Typ::Response(ResMethod::NotAllocated);
+		Class::Req(Request::Allocate) if !unk.is_empty() => {
+			msg.typ = Response::NotAllocated.into();
 			msg.length.get_mut().set(0);
 			msg.append_val(known::UNKNOWN_ATTRIBUTES, unk.as_slice());
 		}
 		_ if !unk.is_empty() => return Action::Drop,
 
-		Typ::Request(ReqMethod::Bind) => {
-			msg.typ = Typ::Response(ResMethod::Bound);
+		Class::Req(Request::Bind) => {
+			msg.typ = Response::Bound.into();
 			msg.length.get_mut().set(0);
 			add_mapped(msg);
 		}
 		// No usable credentials: 401, challenging with a fresh nonce bound to
 		// this client.  Unsigned — we have no key to sign with.
 		// Only methods that have an error variant: anything else would panic in to_err.
-		Typ::Request(method)
+		Class::Req(method)
 			if !integrity
 				|| realm != Parsed::Valid("none")
 				|| !crate::nonce::verify_nonce(&nonce, &mapped) =>
 		{
-			msg.typ = Typ::Response(method.to_err());
+			msg.typ = method.error().into();
 			msg.length.get_mut().set(0);
 			if !integrity {
 				msg.append_val(
@@ -383,21 +384,21 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 				&crate::nonce::issue_nonce(&mapped, Duration::from_mins(30)),
 			);
 		}
-		Typ::Request(ReqMethod::Allocate) => {
+		Class::Req(Request::Allocate) => {
 			// Tracks which iceServers credential clients are still configured with.
 			if let Parsed::Valid(user) = username {
 				info!(user, %mapped, "allocate");
 			}
-			msg.typ = Typ::Response(ResMethod::Allocated);
+			msg.typ = Response::Allocated.into();
 			msg.length.get_mut().set(0);
 			add_mapped(msg);
 			msg.append_val(known::LIFETIME, &lifetime);
 			return Action::Allocate;
 		}
 		// Close notification: tear the allocation down.
-		Typ::Request(ReqMethod::Refresh) if lifetime.get() == 0 => return Action::Close,
-		Typ::Request(ReqMethod::Refresh) => {
-			msg.typ = Typ::Response(ResMethod::Refreshed);
+		Class::Req(Request::Refresh) if lifetime.get() == 0 => return Action::Close,
+		Class::Req(Request::Refresh) => {
+			msg.typ = Class::Res(Response::Refreshed);
 			msg.length.get_mut().set(0);
 			msg.append_val(known::LIFETIME, &lifetime);
 			msg.append_val(
@@ -407,8 +408,8 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 			return Action::Refresh(size_of_val(msg.trim()));
 		}
 		// TURN permission are a little bit like conntrack expectations: the application is saying it expects to receive packets from the peer address.  I don't currently enforce outgoing connection tracking in the firewall so it's a no op here.
-		Typ::Request(ReqMethod::AddExpectation) => {
-			msg.typ = Typ::Response(ResMethod::ExpectationAdded);
+		Class::Req(Request::AddExpectation) => {
+			msg.typ = Class::Res(Response::ExpectationAdded);
 			msg.length.get_mut().set(0);
 		}
 		// We don't do channels.  438 with *no* NONCE attribute is the refusal
@@ -421,14 +422,17 @@ fn handle_turn(msg: &mut Stun, mapped: SocketAddrV6) -> Action {
 		// the stale-nonce arm above — that's what makes it a no-op rather than a
 		// retry loop — and don't touch any of it without an e2e that holds a
 		// relayed pair open for a minute (`tests/soak.html`).
-		Typ::Request(ReqMethod::AssignChannel) => {
-			msg.typ = Typ::Response(ResMethod::ChannelNotAssigned);
+		Class::Req(Request::AssignChannel) => {
+			msg.typ = Class::Res(Response::ChannelNotAssigned);
 			msg.length.get_mut().set(0);
 			msg.append_val(
 				known::ERROR_CODE,
 				&ErrorCode::new(ClientErr::StaleNonce.into(), *b"channels unsupported"),
 			);
 		}
+
+		// Drop any methods that are added in the future (Currently there aren't any so this is unreachable)
+		_ => return Action::Drop,
 	}
 
 	if integrity {
@@ -653,15 +657,12 @@ pub fn main() -> Result<Never> {
 					const TURN_DATA_OVERHEAD: usize = 20 + 24 + 4;
 					// In the buffer: the key pads come first, and aren't sent
 					const DATA_OFFSET: usize = Stun::HEADROOM + TURN_DATA_OVERHEAD;
-					let packet = match read_network(
-						&network,
-						&mut buffer[DATA_OFFSET..],
-						&args.router,
-					) {
-						Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-						Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-						v => v?,
-					};
+					let packet =
+						match read_network(&network, &mut buffer[DATA_OFFSET..], &args.router) {
+							Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+							Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+							v => v?,
+						};
 
 					let msg;
 					let receiver;
@@ -674,7 +675,7 @@ pub fn main() -> Result<Never> {
 							let datagram_length = udp.length.get() - size_of::<Udp>() as u16;
 							let sender =
 								Addr6::new(Ipv6Addr::from_octets(ip.src), udp.src_port.get());
-							msg = Stun::new(Typ::Request(ReqMethod::Recv), &mut buffer)
+							msg = Stun::new(Request::Recv, &mut buffer)
 								.map_err(|e| eyre!("{e:?}"))?;
 							msg.append_val(known::XOR_PEER_ADDRESS, &sender.xor(&msg.txid));
 							msg.append_once(|_, a| {
@@ -701,7 +702,7 @@ pub fn main() -> Result<Never> {
 								Ipv6Addr::from_octets(inner_ip.dst),
 								inner_udp.dst_port.get(),
 							);
-							msg = Stun::new(Typ::Request(ReqMethod::Recv), &mut buffer)
+							msg = Stun::new(Request::Recv, &mut buffer)
 								.map_err(|e| eyre!("{e:?}"))?;
 							msg.append_val(known::XOR_PEER_ADDRESS, &peer.xor(&msg.txid));
 							msg.append_once(|_, a| {
@@ -809,7 +810,7 @@ pub fn main() -> Result<Never> {
 					};
 
 					// Handle Send indications here since we only want to process them via established sockets
-					if msg.typ == Typ::Request(ReqMethod::Send) {
+					if msg.typ == Request::Send.into() {
 						let mut peer = Parsed::NotPresent;
 						let mut data = Parsed::NotPresent;
 
@@ -897,7 +898,7 @@ pub fn main() -> Result<Never> {
 				break;
 			} else {
 				// Try to send a keepalive message:
-				let msg = Stun::new(Typ::Request(ReqMethod::Bind), &mut buffer).unwrap();
+				let msg = Stun::new(Request::Bind, &mut buffer).unwrap();
 				let end = size_of_val(msg.trim());
 				client.keepalives.update(|v| v + 1);
 				match client.conn.maybe_send_frame(&buffer[Stun::HEADROOM..end]) {

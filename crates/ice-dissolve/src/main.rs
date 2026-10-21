@@ -3,7 +3,7 @@ use std::net::{Ipv6Addr, SocketAddrV6};
 use eyre::Result;
 
 use common::{Packet, read_network, write_network_udp};
-use stun::{ReqMethod, ResMethod, Stun, Typ, addr::Addr6, known};
+use stun::{Request, Response, Stun, addr::Addr6, known};
 use tun_rs::DeviceBuilder;
 use zerocopy::TryFromBytes;
 
@@ -24,7 +24,7 @@ fn main() -> Result<Never> {
 	let mut buffer = vec![0; 4096];
 
 	// Write the ICE password into the buffer
-	let tmp = Stun::new(Typ::Request(ReqMethod::Bind), &mut buffer).unwrap();
+	let tmp = Stun::new(Request::Bind, &mut buffer).unwrap();
 	tmp.set_key(b"the/ice/password/constant");
 
 	loop {
@@ -40,11 +40,11 @@ fn main() -> Result<Never> {
 		let Ok(msg) = Stun::try_mut_from_bytes(&mut buffer) else {
 			continue;
 		};
-		if msg.typ != Typ::Request(ReqMethod::Bind) {
+		if msg.typ != Request::Bind.into() {
 			continue;
 		}
 
-		msg.typ = Typ::Response(ResMethod::Bound);
+		msg.typ = Response::Bound.into();
 		msg.length.get_mut().set(0);
 		let mapped = Addr6::new(ip.src.into(), udp.src_port.get()).xor(&msg.txid);
 		msg.append_val(known::XOR_MAPPED_ADDRESS, &mapped);

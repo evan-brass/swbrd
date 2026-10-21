@@ -56,7 +56,7 @@ fn vector_2_1_decode() {
 	let mut buffer = with_headroom(VECTOR_2_1);
 
 	let msg = Stun::try_mut_from_bytes(&mut buffer).unwrap();
-	assert_eq!(msg.typ, Typ::Request(ReqMethod::Bind));
+	assert_eq!(msg.typ, Request::Bind.into());
 
 	msg.set_key(b"VOkJxbRl1RmTxUk/WvJxBt");
 	msg.length.set(U16::new(0));
@@ -93,12 +93,10 @@ fn vector_2_1_decode() {
 #[test]
 fn vector_2_1_encode() {
 	let mut buffer = vec![0x20; Stun::HEADROOM + size_of_val(VECTOR_2_1)];
-	let msg = Stun::new(Typ::Request(ReqMethod::Bind), &mut buffer).unwrap();
-	msg.txid = Txid::Magic {
-		id: [
-			0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
-		],
-	};
+	let msg = Stun::new(Request::Bind, &mut buffer).unwrap();
+	msg.txid = Txid::Magic([
+		0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
+	]);
 
 	msg.set_key(b"VOkJxbRl1RmTxUk/WvJxBt");
 	msg.append_val(known::SOFTWARE, "STUN test client");
@@ -147,7 +145,7 @@ fn vector_2_2_decode() {
 	let mut buffer = with_headroom(VECTOR_2_2);
 
 	let msg = Stun::try_mut_from_bytes(&mut buffer).unwrap();
-	assert_eq!(msg.typ, Typ::Response(ResMethod::Bound));
+	assert_eq!(msg.typ, Response::Bound.into());
 
 	msg.set_key(b"VOkJxbRl1RmTxUk/WvJxBt");
 	msg.length.set(U16::new(0));
@@ -181,12 +179,10 @@ fn vector_2_2_decode() {
 #[test]
 fn vector_2_2_encode() {
 	let mut buffer = vec![0x20; Stun::HEADROOM + size_of_val(VECTOR_2_2)];
-	let msg = Stun::new(Typ::Response(ResMethod::Bound), &mut buffer).unwrap();
-	msg.txid = Txid::Magic {
-		id: [
-			0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
-		],
-	};
+	let msg = Stun::new(Response::Bound, &mut buffer).unwrap();
+	msg.txid = Txid::Magic([
+		0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
+	]);
 
 	msg.set_key(b"VOkJxbRl1RmTxUk/WvJxBt");
 	msg.append_val(known::SOFTWARE, "test vector");

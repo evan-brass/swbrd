@@ -23,7 +23,7 @@ mod typ;
 pub struct Stun {
 	ipad: Cell<[u8; 64]>,
 	opad: Cell<[u8; 64]>,
-	pub typ: Typ,
+	pub typ: Class,
 	#[doc(hidden)]
 	pub length: Cell<U16>,
 	pub txid: Txid,
@@ -60,16 +60,20 @@ impl Stun {
 			.via_into_bytes();
 		ret
 	}
-	pub fn new(typ: Typ, buffer: &mut [u8]) -> Result<&mut Self, SizeError<&mut [u8], Self>> {
+	pub fn new<C: Into<Class>>(
+		typ: C,
+		buffer: &mut [u8],
+	) -> Result<&mut Self, SizeError<&mut [u8], Self>> {
 		// Write valid bytes into the buffer before trying to read it as a &mut Stun
 		if buffer.len() >= (Self::HEADROOM + 20) {
 			// This is less then ideal.  1.8 billion slice indexes instead of 3 raw pointers... sux
+			let typ = typ.into();
 			typ.write_to(&mut buffer[offset_of!(Self, typ)..][..size_of_val(&typ)])
 				.unwrap();
 			U16::new(0)
 				.write_to(&mut buffer[offset_of!(Self, length)..][..size_of::<U16>()])
 				.unwrap();
-			let txid = Txid::new();
+			let txid = Txid::default();
 			txid.write_to(&mut buffer[offset_of!(Self, txid)..][..size_of_val(&txid)])
 				.unwrap();
 		}
