@@ -502,20 +502,6 @@
 		font-size: 11.5px;
 	}
 
-	.abuse-line {
-		display: flex;
-		gap: 18px;
-		margin-top: 14px;
-		padding-top: 14px;
-		border-top: 1px solid var(--line);
-		font-size: 12.5px;
-		color: var(--ink-soft);
-	}
-	.abuse-line b {
-		color: var(--ink);
-		font-family: ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, monospace;
-	}
-
 	footer {
 		font-size: 12px;
 		color: var(--ink-muted);
@@ -563,7 +549,6 @@
 			<h2>Daemon health</h2>
 			<p class="caption">systemd state for the four relay services.</p>
 			<div class="health-list" id="health"></div>
-			<div class="abuse-line" id="abuse"></div>
 		</div>
 	</div>
 
@@ -791,17 +776,6 @@
 					up + ' / ' + units.length,
 					up === units.length ? 'all services running' : 'check daemon health below',
 					up === units.length ? 'good' : 'critical',
-				),
-			);
-
-			var abuse = snap.aggregate.abuse;
-			var abuseTotal = abuse.naughty_list_size + abuse.rst_meter_size;
-			wrap.appendChild(
-				statTile(
-					'RST-flood watch',
-					String(abuseTotal),
-					abuse.naughty_list_size + ' blocked · ' + abuse.rst_meter_size + ' being metered',
-					abuse.naughty_list_size > 0 ? 'critical' : undefined,
 				),
 			);
 		}
@@ -1162,17 +1136,6 @@
 				);
 				host.appendChild(row);
 			});
-
-			var abuse = document.getElementById('abuse');
-			abuse.innerHTML = '';
-			var a1 = el('span');
-			a1.appendChild(document.createTextNode('Naughty list '));
-			a1.appendChild(el('b', { text: String(snap.aggregate.abuse.naughty_list_size) }));
-			var a2 = el('span');
-			a2.appendChild(document.createTextNode('RST meter '));
-			a2.appendChild(el('b', { text: String(snap.aggregate.abuse.rst_meter_size) }));
-			abuse.appendChild(a1);
-			abuse.appendChild(a2);
 		}
 
 		function renderFooter() {

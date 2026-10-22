@@ -118,8 +118,6 @@ echo ===SESSIONS===
 ss -tunH 'sport = :3478'
 echo ===ACCT===
 /usr/sbin/nft -j list table inet turn_acct
-echo ===ABUSE===
-/usr/sbin/nft -j list table inet santa
 echo ===LINK===
 ip -s -j link show turnserver
 echo ===HEALTH===
@@ -315,7 +313,6 @@ const { allocs, transports } = parseAllocs(sections.ALLOCS ?? '');
 const sniLog = parseSni(sections.SNI ?? '');
 const sessions = parseSessions(sections.SESSIONS ?? '');
 const acctSets = nftSets(sections.ACCT ?? '{}');
-const abuseSets = nftSets(sections.ABUSE ?? '{}');
 const turnserverLink = linkStats(sections.LINK ?? '[]');
 const health = parseHealth(sections.HEALTH ?? '', [
 	'turnserver',
@@ -505,10 +502,6 @@ const report = {
 		usernames,
 		user_domains: userDomains,
 		turnserver_link: turnserverLink,
-		abuse: {
-			naughty_list_size: (abuseSets.get('naughty_list') ?? []).length,
-			rst_meter_size: (abuseSets.get('rst_meter') ?? []).length,
-		},
 	},
 	health,
 	meta: { geoip: geoipStatus, errors: [] },

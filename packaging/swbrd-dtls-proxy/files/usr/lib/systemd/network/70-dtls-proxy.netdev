@@ -1,6 +1,0 @@
-[NetDev]
-Name=dtls-proxy
-Kind=tun
-
-[Tun]
-User=swbrd
