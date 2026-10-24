@@ -1,13 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
-	"crates/chan",
 	"crates/common",
-	"crates/dtls",
-	"crates/dtls-proxy",
-	"crates/ext-echo",
-	"crates/ice-dissolve", "crates/sctp", "crates/socket3",
+	"crates/ice-dissolve",
+	"crates/sctp",
+	"crates/socket3",
 	"crates/stun",
-	"crates/swbrd",
 	"crates/turnserver"
 ]
