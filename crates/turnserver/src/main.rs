@@ -169,7 +169,7 @@ fn main() -> Result<()> {
 			let is_tcp = fd_net_hosts.contains(&(fd as u32));
 
 			let mut do_dispose = e.is_error() || e.is_read_closed() || e.is_write_closed();
-			loop {
+			'request: loop {
 				// SAFETY: Always perform at least one syscall to check for closed sockets (EBADF) before double closing in do_dispose
 				let mut iov = [IoSliceMut::new(&mut buffer)];
 				// Responses have to come from the same IP that the request was sent to
@@ -443,7 +443,10 @@ fn main() -> Result<()> {
 							(_, _) if is_stateless => sender,
 							(sender, Some(receiver)) => {
 								nlmsg.put_header(&nfgenmsg {
-									family: netlink::netfilter::Family::IPv4,
+									family: match sender.ip() {
+										IpAddr::V4(_) => netlink::netfilter::Family::IPv4,
+										IpAddr::V6(_) => netlink::netfilter::Family::IPv6,
+									},
 									ver: 0,
 									pad1: [0, 0],
 								});
@@ -457,15 +460,17 @@ fn main() -> Result<()> {
 									(IpAddr::V4(sender), IpAddr::V4(receiver)) => {
 										ip.nest()
 											.put_typ(CTA_IP_V4_SRC)
-											.put_u32(receiver.to_bits());
-										ip.nest().put_typ(CTA_IP_V4_DST).put_u32(sender.to_bits());
+											.put_slice(&receiver.octets());
+										ip.nest()
+											.put_typ(CTA_IP_V4_DST)
+											.put_slice(&sender.octets());
 									}
 									(IpAddr::V6(sender), IpAddr::V6(receiver)) => {
 										ip.nest()
-											.put_typ(CTA_IP_V6_SRC | NLA_F_NET_BYTEORDER)
+											.put_typ(CTA_IP_V6_SRC)
 											.put_slice(&receiver.octets());
 										ip.nest()
-											.put_typ(CTA_IP_V6_DST | NLA_F_NET_BYTEORDER)
+											.put_typ(CTA_IP_V6_DST)
 											.put_slice(&sender.octets());
 									}
 									_ => {
@@ -512,7 +517,7 @@ fn main() -> Result<()> {
 										continue;
 									}
 									match nlmsg.body() {
-										netlink::Body::Ack(attrs) => {
+										netlink::Body::Msg(_, attrs) => {
 											let errmsg = format_args!(
 												"Conntrack response has missing attributes {attrs:?}"
 											);
@@ -551,14 +556,14 @@ fn main() -> Result<()> {
 												.ok_or_eyre(std::fmt::format(errmsg))?
 												.value
 												.try_into()?;
-											let port = u16::from_ne_bytes(port);
+											let port = u16::from_be_bytes(port);
 											break SocketAddr::new(ip, port);
 										}
 										b => {
 											warn!(
 												"Unexpected netlink message matching our seq {b:?}"
 											);
-											continue;
+											continue 'request;
 										}
 									}
 								}

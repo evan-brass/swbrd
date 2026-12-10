@@ -1,6 +1,7 @@
 use libc::{AF_INET, AF_INET6};
 use zerocopy::{
-	Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned, transmute, try_transmute,
+	Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned, ValidityError, transmute,
+	try_transmute,
 };
 
 use crate::{Protocol, view};
@@ -40,7 +41,13 @@ pub enum CtOp {
 }
 impl From<Netfilter> for u16 {
 	fn from(value: Netfilter) -> Self {
-		u16::from_ne_bytes(transmute!(value))
+		u16::from_be_bytes(transmute!(value))
+	}
+}
+impl TryFrom<u16> for Netfilter {
+	type Error = ValidityError<[u8; 2], Self>;
+	fn try_from(value: u16) -> Result<Self, Self::Error> {
+		try_transmute!(value.to_be_bytes())
 	}
 }
 
@@ -62,7 +69,7 @@ pub struct nfgenmsg {
 impl Protocol for Netfilter {
 	type Header<'a> = &'a nfgenmsg;
 	fn header<'a>(typ: u16, payload: &'a [u8]) -> Option<(Self::Header<'a>, usize)> {
-		let _: Self = try_transmute!(typ.to_ne_bytes()).ok()?;
+		let _ = Self::try_from(typ).ok()?;
 		view(payload)
 	}
 }
