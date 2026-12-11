@@ -4,7 +4,12 @@
 
 pub use bytes;
 use bytes::BufMut;
-use core::{cell::Cell, convert::Infallible, fmt::Write, net::SocketAddr};
+use core::{
+	cell::Cell,
+	convert::Infallible,
+	fmt::Write,
+	net::{SocketAddr, SocketAddrV4, SocketAddrV6},
+};
 use hmac::{Hmac, Mac, digest::FixedOutput};
 use sha1::Sha1;
 pub use zerocopy;
@@ -128,6 +133,14 @@ impl Attr {
 	#[inline]
 	pub fn is_comprehension_required(&self) -> bool {
 		self.typ & 0x8000 != 0
+	}
+	/// Decode the value as an XOR'd address (XOR-PEER-ADDRESS, XOR-MAPPED-ADDRESS, ...) of the message with transaction `id`
+	pub fn xor_address(&self, id: &Txid) -> Option<SocketAddr> {
+		if let Ok(v4) = addr::Addr::<addr::Xor, [u8; 4]>::try_read_from_bytes(&self.value) {
+			return Some(SocketAddrV4::from(v4.xor(id)).into());
+		}
+		let v6 = addr::Addr::<addr::Xor, [u8; 16]>::try_read_from_bytes(&self.value).ok()?;
+		Some(SocketAddrV6::from(v6.xor(id)).into())
 	}
 }
 

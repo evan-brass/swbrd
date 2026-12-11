@@ -1,7 +1,10 @@
+mod packet;
+
 use std::{
 	fmt,
 	io::{ErrorKind, IoSlice, IoSliceMut, Write},
-	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+	net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket},
+	ops::RangeInclusive,
 	os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
 	process::{Command, Stdio},
 	ptr::null_mut,
@@ -38,13 +41,54 @@ use stun::{
 		ErrCode::{self},
 	},
 	known,
-	zerocopy::{FromBytes, IntoBytes, TryFromBytes, network_endian::U32, transmute},
+	zerocopy::{FromBytes, IntoBytes, TryFromBytes, network_endian::U32},
 };
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::{EnvFilter, util::SubscriberInitExt};
 
 // ioctl to read how much data is unacked
 nix::ioctl_read_bad!(ioctl_tiocoutq, nix::libc::TIOCOUTQ, std::ffi::c_int);
+
+/// Where rules.nft SNATs incoming :3478 UDP: v4 clients into 198.18.0.0/16, v6 clients into ::6666:198.19.0.0/112.
+/// Relayed addresses carry these (or a TCP fd) in their low 32 bits. Keep in sync with rules.nft.
+const SNAT4: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(198, 18, 0, 0), 16);
+const SNAT6: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(198, 19, 0, 0), 16);
+const SNAT6_PREFIX: u128 = 0x6666 << 32;
+
+/// The relayed address of a client: NET | (the TCP stream's fd, or the client's SNAT address), with the client's port.
+/// Everything a client sends through one 5-tuple (Allocate, Send) shares one SNAT mapping, so this is the same for both.
+fn relayed_addr(net: Ipv6Net, tcp_fd: Option<RawFd>, sender: SocketAddr) -> SocketAddrV6 {
+	let host = match (tcp_fd, sender.ip()) {
+		(Some(fd), _) => fd as u32,
+		(None, IpAddr::V4(v4)) => v4.to_bits(),
+		(None, IpAddr::V6(v6)) => v6.to_bits() as u32,
+	};
+	SocketAddrV6::new(
+		net.network() | Ipv6Addr::from_bits(host as u128),
+		sender.port(),
+		0,
+		0,
+	)
+}
+
+/// Relay a datagram from a client's relayed address out of the TUN
+fn relay_out(
+	tun: &tun_rs::SyncDevice,
+	buf: &mut [u8],
+	relayed: SocketAddrV6,
+	peer: SocketAddrV6,
+	data: &[u8],
+) {
+	let Some(len) = packet::write_udp6(buf, relayed, peer, data) else {
+		debug!("Dropping oversized datagram for {peer}");
+		return;
+	};
+	match tun.send(&buf[..len]) {
+		Ok(_) => {}
+		Err(e) if e.kind() == ErrorKind::WouldBlock => debug!("TUN full, dropping datagram"),
+		Err(e) => warn!("TUN send failed: {e}"),
+	}
+}
 
 /// Cap on outstanding conntrack lookups. Allocates beyond this are dropped (the client will retransmit).
 const MAX_PENDING: usize = 1024;
@@ -102,7 +146,7 @@ fn send_response(
 	fd: RawFd,
 	frame: &[u8],
 	pktinfo: Option<&PktInfo>,
-	peer: &SockaddrStorage,
+	peer: Option<&SockaddrStorage>,
 ) -> Result<(), Errno> {
 	let buffer_size = SndBuf.get(&unsafe { BorrowedFd::borrow_raw(fd) })?;
 	let mut waiting = 0;
@@ -121,7 +165,8 @@ fn send_response(
 	let mut start = 0;
 	while start < frame.len() {
 		let iov = [IoSlice::new(&frame[start..])];
-		match sendmsg(fd, &iov, cmsg.as_slice(), MsgFlags::empty(), Some(peer)) {
+		// MSG_NOSIGNAL: a closed stream returns EPIPE instead of raising SIGPIPE (which stops the process under a debugger)
+		match sendmsg(fd, &iov, cmsg.as_slice(), MsgFlags::MSG_NOSIGNAL, peer) {
 			Err(Errno::EINTR | Errno::EAGAIN) => continue,
 			Err(e) => return Err(e),
 			Ok(n) => start += n,
@@ -207,12 +252,137 @@ fn conntrack_replies(
 			allocate_success(msg, mapped, p.relayed, p.lifetime);
 			msg.append().put_integrity_sha1(p.authkey);
 			let frame_length = msg.frame_length();
-			if let Err(e) = send_response(p.fd, &buffer[..frame_length], Some(&p.pktinfo), &p.peer)
-			{
+			if let Err(e) = send_response(
+				p.fd,
+				&buffer[..frame_length],
+				Some(&p.pktinfo),
+				Some(&p.peer),
+			) {
 				info!("sendmsg error {e}");
 			}
 		}
 	}
+}
+
+/// The relay network: `NET` if set, otherwise `a:b:c:d:pid_hi:pid_lo::/96`, where a:b:c:d is the /64 of the
+/// address this machine uses to reach the IPv6 internet. Distinct processes (in one pid namespace) get distinct /96s.
+fn relay_net() -> Result<Ipv6Net> {
+	if let Some(net) = std::env::var_os("NET") {
+		let net = Ipv6Net::from_str(net.to_str().ok_or_eyre("NET isn't UTF-8")?)?;
+		if net.prefix_len() != 96 {
+			return Err(eyre!("NET must be a /96"));
+		}
+		return Ok(net.trunc());
+	}
+	// Connecting a UDP socket only does a route lookup (nothing is sent): the local address is the source the kernel would pick
+	let probe = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))?;
+	probe
+		.connect((Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 1), 9))
+		.map_err(|e| eyre!("No IPv6 route to the internet ({e}): set NET to a /96"))?;
+	let IpAddr::V6(local) = probe.local_addr()?.ip() else {
+		return Err(eyre!("IPv6 socket has a non-IPv6 address"));
+	};
+	let pid = std::process::id();
+	let [a, b, c, d, ..] = local.segments();
+	let net = Ipv6Net::new_assert(
+		Ipv6Addr::new(a, b, c, d, (pid >> 16) as u16, pid as u16, 0, 0),
+		96,
+	);
+	if net.contains(&local) {
+		return Err(eyre!(
+			"Relay network {net} would contain this machine's address {local}"
+		));
+	}
+	info!("Relaying from {net} (the /64 of {local}, pid {pid})");
+	Ok(net)
+}
+
+/// A random transaction ID (for indications, which have no request to echo)
+fn random_txid() -> Result<Txid> {
+	let mut id = [0u8; 12];
+	let ret = unsafe { nix::libc::getrandom(id.as_mut_ptr().cast(), id.len(), 0) };
+	if Errno::result(ret)? as usize != id.len() {
+		return Err(eyre!("Short getrandom"));
+	}
+	Ok(Txid::Magic(id))
+}
+
+/// Sockets a relayed packet can be delivered through
+struct Clients<'a> {
+	nat4: &'a Socket,
+	nat6: &'a Socket,
+	fd_net_hosts: RangeInclusive<u32>,
+}
+impl Clients<'_> {
+	/// Map the low 32 bits of a relayed address back to the client: (fd to send on, address to send to (UDP only))
+	fn resolve(&self, relayed: SocketAddrV6) -> Option<(RawFd, Option<SockaddrStorage>)> {
+		let host = Ipv4Addr::from_bits(relayed.ip().to_bits() as u32);
+		if self.fd_net_hosts.contains(&host.to_bits()) {
+			Some((host.to_bits() as RawFd, None))
+		} else if SNAT4.contains(&host) {
+			let client = SocketAddrV4::new(host, relayed.port());
+			Some((self.nat4.as_raw_fd(), Some(client.into())))
+		} else if SNAT6.contains(&host) {
+			let ip = Ipv6Addr::from_bits(SNAT6_PREFIX | host.to_bits() as u128);
+			let client = SocketAddrV6::new(ip, relayed.port(), 0, 0);
+			Some((self.nat6.as_raw_fd(), Some(client.into())))
+		} else {
+			None
+		}
+	}
+}
+
+/// Drain the TUN device, delivering UDP datagrams addressed to relayed addresses to their clients as Data indications
+fn tun_packets(
+	tun: &tun_rs::SyncDevice,
+	net: Ipv6Net,
+	clients: &Clients,
+	tun_buffer: &mut [u8],
+	buffer: &mut [u8],
+) -> Result<()> {
+	loop {
+		let received = match tun.recv(tun_buffer) {
+			Ok(n) => n,
+			Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+			Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+			Err(e) => return Err(e.into()),
+		};
+		let Some((peer, relayed, payload)) = packet::parse_udp6(&tun_buffer[..received]) else {
+			debug!("Dropping non-UDP (or invalid) packet from the TUN");
+			continue;
+		};
+		let Some((fd, client)) = net
+			.contains(relayed.ip())
+			.then(|| clients.resolve(relayed))
+			.flatten()
+		else {
+			debug!("Dropping packet for unrelayed address {relayed}");
+			continue;
+		};
+
+		buffer[..2].copy_from_slice(Class::from(Request::Recv).as_bytes());
+		buffer[4..20].copy_from_slice(random_txid()?.as_bytes());
+		let msg = Stun::try_mut_from_bytes(&mut *buffer).expect("valid STUN header");
+		msg.clear();
+		msg.append()
+			.put_typ(known::XOR_PEER_ADDRESS)
+			.put_xor_address(peer.into());
+		msg.append().put_typ(known::DATA).put_slice(payload);
+		let frame_length = msg.frame_length();
+		if let Err(e) = send_response(fd, &buffer[..frame_length], None, client.as_ref()) {
+			debug!("Failed to deliver relayed packet to {fd} {client:?}: {e}");
+		}
+	}
+}
+
+/// Discard `len` bytes that were peeked from a TCP stream
+fn consume(fd: RawFd, len: usize) -> Result<(), Errno> {
+	let mut remaining = len;
+	while remaining > 0 {
+		let ret = unsafe { nix::libc::recv(fd, null_mut(), remaining, MsgFlags::MSG_TRUNC.bits()) };
+		remaining = remaining.saturating_sub(Errno::result(ret)? as usize);
+	}
+	Ok(())
 }
 
 fn main() -> Result<()> {
@@ -220,15 +390,8 @@ fn main() -> Result<()> {
 		.with_env_filter(EnvFilter::from_default_env());
 	SubscriberInitExt::try_init(ts)?;
 
-	// Figure out what subnet we're supposed to assign to our vpn interface
-	let net = match std::env::var("NET") {
-		Err(std::env::VarError::NotPresent) => "2001:db8::3478:0:0/96".into(),
-		v => v?,
-	};
-	let net = Ipv6Net::from_str(&net)?;
-	if net.prefix_len() != 96 {
-		return Err(eyre!("Your network must be a /96"));
-	}
+	// The subnet we assign to our vpn interface and relay from
+	let net = relay_net()?;
 	let router = net
 		.hosts()
 		.nth(1)
@@ -255,7 +418,6 @@ fn main() -> Result<()> {
 	// Create our vpn interface
 	let tun = tun_rs::DeviceBuilder::new()
 		.ipv6(router, net.netmask())
-		.enable(false)
 		.build_sync()?;
 
 	// Netlink socket to query conntrack
@@ -322,12 +484,19 @@ fn main() -> Result<()> {
 
 	let mut buffer = vec![0; 65536].into_boxed_slice();
 	let mut nl_buffer = vec![0; 1024].into_boxed_slice();
+	let mut tun_buffer = vec![0; 65536].into_boxed_slice();
+	let clients = Clients {
+		nat4: &sock_nat4,
+		nat6: &sock_nat6,
+		fd_net_hosts: fd_net_hosts.clone(),
+	};
 
 	loop {
 		let mut do_accept = false;
 		'event: for e in events.into_iter() {
 			if e.token() == tun_token {
-				todo!("{e:?}")
+				tun_packets(&tun, net, &clients, &mut tun_buffer, &mut buffer)?;
+				continue;
 			}
 			if e.token() == accept_token {
 				do_accept = true;
@@ -365,16 +534,14 @@ fn main() -> Result<()> {
 						}
 						break;
 					}
-					// If there's less than 20 bytes read don't even try to read it as STUN
-					// Otherwise, bad data in the buffer from a previous read could close unrelated tcp streams.
-					// This isn't a problem for UDP since those are always complete/error
-					// TODO: I don't really know in what situation address would be None...
-					Ok(RecvMsg { bytes: ..20, .. }) | Ok(RecvMsg { address: None, .. }) => {
-						// Partially received TCP -> wait, UDP -> skip/drop
-						if is_tcp && !do_dispose {
-							continue;
-						} else {
+					// Too short for STUN: partially received TCP -> wait, UDP -> skip/drop.
+					// (Bad data left in the buffer from a previous read must not be parsed: it could close unrelated tcp streams.)
+					// Breaking out of a UDP socket's loop would strand the rest of its queue (mio is edge triggered).
+					Ok(RecvMsg { bytes: ..20, .. }) => {
+						if is_tcp {
 							break;
+						} else {
+							continue;
 						}
 					}
 					Ok(v) => v,
@@ -399,8 +566,8 @@ fn main() -> Result<()> {
 				});
 				let receiver = pktinfo.map(|pi| SocketAddr::new(pi.ip(), local_port));
 
-				// Reconstitute the peer address
-				let address = address.unwrap();
+				// Reconstitute the peer address (nix always returns one; for TCP it is empty)
+				let address = address.expect("recvmsg returns an address");
 				let sender = if is_tcp {
 					getpeername::<SockaddrStorage>(fd)
 						.ok()
@@ -424,12 +591,19 @@ fn main() -> Result<()> {
 					)
 				};
 
+				let Some(sender) = sender else {
+					warn!("Failed to reconstitute sender for {fd} {address}");
+					do_dispose = true;
+					if is_tcp { break } else { continue }
+				};
+				let relayed = relayed_addr(net, is_tcp.then_some(fd), sender);
+
 				let buffer_length = buffer.len();
 				let msg = match Stun::try_mut_from_bytes(&mut buffer) {
 					Err(stun::zerocopy::ConvertError::Validity(v)) => {
-						info!("Stun message invalid {v} closing");
+						info!("Stun message invalid {v}");
 						do_dispose = true;
-						break;
+						if is_tcp { break } else { continue }
 					}
 					Err(e) => panic!("{e:?}"),
 					Ok(v) => v,
@@ -448,14 +622,7 @@ fn main() -> Result<()> {
 				}
 				// Consume the frame
 				if is_tcp {
-					let mut remaining = frame_length;
-					while remaining > 0 {
-						let ret = unsafe {
-							nix::libc::recv(fd, null_mut(), remaining, MsgFlags::MSG_TRUNC.bits())
-						};
-						remaining =
-							remaining.saturating_sub(Errno::result(ret).map(|r| r as usize)?);
-					}
+					consume(fd, frame_length)?;
 				}
 
 				info!("STUN: {fd} {:?} {:?} {sender:?}", msg.typ, msg.id);
@@ -467,32 +634,14 @@ fn main() -> Result<()> {
 					continue;
 				}
 
-				let Some(sender) = sender else {
-					warn!("Failed to reconstitute sender for {fd} {address}");
-					continue;
-				};
-				let relayed_ip = net.network()
-					| if is_tcp {
-						Ipv6Addr::from_octets(transmute!([
-							[0; 4],
-							[0; 4],
-							[0; 4],
-							u32::to_be_bytes(fd as u32)
-						]))
-					} else {
-						net.hostmask()
-							& match sender.ip() {
-								IpAddr::V4(v4) => v4.to_ipv6_mapped(),
-								IpAddr::V6(v6) => v6,
-							}
-					};
-
 				// Message handling state (updated while parsing attributes)
 				let mut error: Option<(ErrCode, String)> = None;
 				let mut unknown_attributes = Vec::new();
 				let mut authkey: Option<Hmac<Sha1>> = None;
 				let mut integrity = false;
 				let mut lifetime = 240;
+				let mut peer: Option<SocketAddr> = None;
+				let mut data: Option<&[u8]> = None;
 
 				for (prefix, attr) in msg.into_iter() {
 					match attr.typ {
@@ -526,6 +675,13 @@ fn main() -> Result<()> {
 								authkey = Some(Hmac::new_from_slice(&hash.0)?)
 							}
 						},
+						known::XOR_PEER_ADDRESS => match attr.xor_address(&prefix.id) {
+							None => {
+								error = Some((ClientErr::BadRequest.into(), "Bad peer".into()));
+							}
+							v => peer = v,
+						},
+						known::DATA => data = Some(&attr.value),
 						known::REALM => {}
 						known::NONCE => {
 							// TODO: Proper nonce handling
@@ -550,7 +706,24 @@ fn main() -> Result<()> {
 					error = Some((ClientErr::UnknownAttribute.into(), format!("")));
 				}
 
-				// TESTING:
+				// Relay Send indications out of the TUN, from the client's relayed address
+				if method == Request::Send {
+					let peer = match (&error, peer, data) {
+						(None, Some(SocketAddr::V6(peer)), Some(_))
+							if peer.ip().to_ipv4_mapped().is_none() =>
+						{
+							peer
+						}
+						_ => {
+							debug!(
+								"Dropping Send: {error:?} peer {peer:?} (only IPv6 peers are relayed)"
+							);
+							continue;
+						}
+					};
+					relay_out(&tun, &mut tun_buffer, relayed, peer, data.unwrap());
+					continue;
+				}
 
 				// TODO: return 401/403/441 if attributes are missing
 				match method {
@@ -563,7 +736,6 @@ fn main() -> Result<()> {
 							.put_typ(known::XOR_MAPPED_ADDRESS)
 							.put_xor_address(sender);
 					}
-					Request::Send => {}
 					// No username = 401
 					_ if authkey.is_none() => {
 						msg.typ = method.failure().into();
@@ -580,7 +752,7 @@ fn main() -> Result<()> {
 					// Bad integrity = 403
 					_ if !integrity => error = Some((ClientErr::Forbidden.into(), format!(""))),
 					Request::Allocate => {
-						let relayed = SocketAddr::new(relayed_ip.into(), sender.port());
+						let relayed = SocketAddr::V6(relayed);
 						match (receiver, pktinfo) {
 							// NAT'd UDP: the sender is our SNAT address, so recover the client's real one from conntrack and respond later
 							(Some(receiver), Some(pktinfo)) if !is_stateless => {
@@ -618,6 +790,29 @@ fn main() -> Result<()> {
 							_ => allocate_success(msg, sender, relayed, lifetime),
 						}
 					}
+					// Stateless: allocations live as long as the client's conntrack entry, so just echo the lifetime (0 = deallocate)
+					Request::Refresh => {
+						msg.clear();
+						msg.typ = method.success().into();
+						msg.append().put_typ(known::LIFETIME).put_u32(lifetime);
+					}
+					// Permissions aren't enforced: just check the peer is relayable
+					Request::AddPermission => match peer {
+						Some(SocketAddr::V6(peer)) if peer.ip().to_ipv4_mapped().is_none() => {
+							msg.clear();
+							msg.typ = method.success().into();
+						}
+						Some(_) => {
+							error =
+								Some((ClientErr::PeerAddressFamilyMismatch.into(), String::new()))
+						}
+						None => error = Some((ClientErr::BadRequest.into(), "No peer".into())),
+					},
+					// Channels would need per-client state. A 438 without a NONCE can't be retried, so Chrome stops binding
+					// channels and keeps using Send/Data indications (without pruning the connection).
+					Request::AssignChannel => {
+						error = Some((ClientErr::StaleNonce.into(), String::new()))
+					}
 					_ => continue,
 				}
 
@@ -647,9 +842,12 @@ fn main() -> Result<()> {
 
 				// Send the response
 				let frame_length = msg.frame_length();
-				if let Err(e) =
-					send_response(fd, &buffer[..frame_length], pktinfo.as_ref(), &address)
-				{
+				if let Err(e) = send_response(
+					fd,
+					&buffer[..frame_length],
+					pktinfo.as_ref(),
+					Some(&address),
+				) {
 					info!("sendmsg error {e}");
 					do_dispose = true;
 				}
