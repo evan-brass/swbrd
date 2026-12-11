@@ -9,6 +9,7 @@ const urls = [
 ];
 
 const table = document.querySelector('table#status');
+table.innerHTML = '<tr><th>URL</th><th>Allocated/Mapped Address</th><th>ICE</th><th>Related Address</th></tr>';
 function insert(new_url) {
 	let i = 0;
 	for (; i < table.rows.length; ++i) {
@@ -22,14 +23,13 @@ for (const url of urls) {
 	const test = new RTCPeerConnection({
 		iceServers: [{
 			urls: [url],
-			username: 'user',
-			credential: 'password',
-		}],
+			username: 'user', credential: 'password',
+		}]
 	});
 	test.addEventListener('icecandidate', ({ candidate: { address, type, relatedAddress } }) => {
 		if (!type || type == 'host') return;
 		const row = insert(url);
-		row.style = 'background-color:lightgreen';
+		row.className = 'success';
 		row.insertCell().innerText = url;
 		row.insertCell().innerText = address;
 		row.insertCell().innerText = type;
@@ -37,7 +37,7 @@ for (const url of urls) {
 	});
 	test.addEventListener('icecandidateerror', ({ errorCode, errorText, address }) => {
 		const row = insert(url);
-		row.style = 'background-color:lightcoral';
+		row.className = 'error';
 		row.insertCell().innerText = url;
 		row.insertCell().innerText = errorText;
 		row.insertCell().innerText = errorCode;

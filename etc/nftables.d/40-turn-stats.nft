@@ -1,0 +1,48 @@
+table inet turn_stats {
+        counter proto_stun { }
+        counter proto_wireguard { }
+        counter proto_zrtp { }
+        counter proto_dtls { }
+        counter proto_dtls13 { }
+        counter proto_quic { }
+        counter proto_rtp { }
+        counter proto_rtcp { }
+        counter proto_unknown { }
+
+        chain forward {
+                type filter hook forward priority 15; policy accept;
+                meta l4proto != udp return
+                iifname != "turnserver" oifname != "turnserver" return
+
+                # Exact two-byte prefixes
+                counter name @th,64,16 map {
+                        0x0001 : "proto_stun",
+                        0x0100 : "proto_wireguard",
+                        0x0101 : "proto_stun",
+                        0x0111 : "proto_stun",
+                        0x0200 : "proto_wireguard",
+                        0x0300 : "proto_wireguard",
+                        0x0400 : "proto_wireguard"
+                } return
+
+                # First byte alone decides
+                counter name @th,64,8 map {
+                        0x10 : "proto_zrtp",
+                        0x14-0x1a : "proto_dtls",
+                        0x20-0x2f : "proto_dtls13",
+                        0x40-0x7f : "proto_quic",
+                        0xc0-0xff : "proto_quic"
+                } return
+
+                # RTP/RTCP: first byte 0x80-0xbf, classified by second byte
+                @th,64,8 0x80-0xbf counter name @th,72,8 map {
+                        0x00-0x22 : "proto_rtp",
+                        0x60-0x7f : "proto_rtp",
+                        0x80-0xa2 : "proto_rtp",
+                        0xc8-0xcf : "proto_rtcp",
+                        0xe0-0xff : "proto_rtp"
+                } return
+
+                counter name "proto_unknown"
+        }
+}

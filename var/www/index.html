@@ -1,27 +1,19 @@
 <!DOCTYPE html>
 <html>
 	<head>
+		<meta charset="utf-8">
+		<meta name="viewport" content="width=device-width, initial-scale=1">
 		<title>turn.evan-brass.net</title>
-		<style>
-		body {
-			max-width: 80ch;
-			margin: 2em auto;
-			tab-size: 4;
-		}
-		</style>
-		<script defer type="module" src="status.js"></script>
+		<meta description="A free STUN/TURN server">
+		<link rel="stylesheet" href="/main.css">
 	</head>
 
 	<body>
-		<header>
-			<h1>turn.evan-brass.net</h1>
-			<p>This is a free STUN / TURN server</p>
-		</header>
-		<main>
-			<h2>How to use</h2>
-			<p>Adjust your WebRTC configuration to include this server:</p>
-			<pre>
-<code lang="json">{
+		<h1>turn.evan-brass.net</h1>
+		<p>A free STUN/TURN server to jumpstart your WebRTC application.</p>
+
+		<figure>
+			<pre><code lang="JSON">{
 	"iceServers": [{
 		"urls": [
 			"turn:turn.evan-brass.net",
@@ -32,8 +24,400 @@
 		"credential": "password"
 	}]
 }</code></pre>
-			<h2>Service Status</h2>
+			<figcaption>Adjust your WebRTC configuration to include this server</figcaption>
+		</figure>
+		
+		<p>STUN is the "<em>What's my IP address</em>?" protocol used by WebRTC, Tailscale, and others.</p>
+		<p>TURN is the fallback relay protocol used by WebRTC to get through firewalls or conceal your ip address.  It's not as common nowadays since most things are hub-and-spoke with a Selective Forwarding Unit (SFU) in the center.</p>
+		<p>Unlike an SFU, a TURN relay doesn't decrypt your media/data.  It can see who you're communicating with, but not what you say.  That's a good thing for both clients and the relay.</p>
+		<p>If you do a cool WebRTC thing with this server or have questions, reach out.</p>
+		<p>WebRTC multiplexes multiple protocols over the same "UDP" socket.  The specifications say that this multiplexing is differentiated by the first byte, however you can get better classification if you look at the first two bytes.</p>
+		
+		<details name="demux-info" open>
+			<summary>First Byte(s) Demultiplexing Table</summary>
+			<table>
+				<tbody>
+					<tr>
+						<td>B<sub>1</sub></td>
+						<td>B<sub>2</sub></td>
+						<th scope="col">x0</th>
+						<th scope="col">x1</th>
+						<th scope="col">x2</th>
+						<th scope="col">x3</th>
+						<th scope="col">x4</th>
+						<th scope="col">x5</th>
+						<th scope="col">x6</th>
+						<th scope="col">x7</th>
+						<th scope="col">x8</th>
+						<th scope="col">x9</th>
+						<th scope="col">xA</th>
+						<th scope="col">xB</th>
+						<th scope="col">xC</th>
+						<th scope="col">xD</th>
+						<th scope="col">xE</th>
+						<th scope="col">xF</th>
+					</tr>
+					<tr>
+						<th rowspan="3" scope="row">00</th>
+						<th scope="row">0x</th>
+						<td title="Reserved"></td>
+						<td class="stun" title="STUN Bind Request"></td>
+						<td title="Reserved"></td>
+						<td class="turn" title="STUN Allocate Request"></td>
+						<td class="turn" title="STUN Refresh Request"></td>
+						<td title="Unassigned"></td>
+						<td colspan="2" title="Reserved"></td>
+						<td class="turn" title="STUN Add Permission Request"></td>
+						<td class="turn" title="STUN Bind Channel Request"></td>
+						<td colspan="6" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">1x</th>
+						<td title="Reserved"></td>
+						<td title="STUN Bind Indication"></td>
+						<td colspan="3" title="Reserved"></td>
+						<td title="Unassigned"></td>
+						<td class="turn" title="STUN Send Indication"></td>
+						<td class="turn" title="STUN Data Indication"></td>
+						<td colspan="2" title="Reserved"></td>
+						<td colspan="6" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">2x-Fx</th>
+						<td colspan="16" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th rowspan="3" scope="row">01</th>
+						<th scope="row">0x</th>
+						<td class="wireguard" title="Wireguard Handshake Initiation"></td>
+						<td class="stun" title="STUN Bind Success"></td>
+						<td title="Reserved"></td>
+						<td class="turn" title="STUN Allocate Success"></td>
+						<td class="turn" title="STUN Refresh Success"></td>
+						<td title="Unassigned"></td>
+						<td colspan="2" title="Reserved"></td>
+						<td class="turn" title="STUN Permission Added"></td>
+						<td class="turn" title="STUN Channel Bound"></td>
+						<td colspan="6" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">1x</th>
+						<td title="Reserved"></td>
+						<td class="stun" title="STUN Bind Error"></td>
+						<td title="Reserved"></td>
+						<td class="turn" title="STUN Allocate Error"></td>
+						<td class="turn" title="STUN Refresh Error"></td>
+						<td title="Unassigned"></td>
+						<td colspan="2" title="Reserved"></td>
+						<td class="turn" title="STUN Permission Error"></td>
+						<td class="turn" title="STUN Channel Error"></td>
+						<td colspan="6" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">2x-Fx</th>
+						<td colspan="16" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th rowspan="2" scope="row">02</th>
+						<th scope="row">0x</th>
+						<td class="stun wireguard" title="STUN GOOG-PING or Wireguard Handshake Response"></td>
+						<td colspan="15" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">1x-Fx</th>
+						<td colspan="16" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th rowspan="3" scope="row">03</th>
+						<th scope="row">0x</th>
+						<td class="stun wireguard" title="STUN GOOG-PING Success or Wireguard Cookie Reply"></td>
+						<td colspan="15" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">1x</th>
+						<td class="stun" title="STUN GOOG-PING Error"></td>
+						<td colspan="15" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">2x-Fx</th>
+						<td colspan="16" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th rowspan="2" scope="row">04</th>
+						<th scope="row">0x</th>
+						<td class="wireguard" title="Wireguard Data"></td>
+						<td colspan="15" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">1x-Fx</th>
+						<td colspan="16" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">05-0F</th>
+						<th>0x-Fx</th>
+						<td colspan="16" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row""">1x</th>
+						<th rowspan="3"></th>
+						<td class="zrtp" title="ZRTP"></td>
+						<td title="invalid ZRTP" colspan="3"></td>
+						<td class="dtls12" title="DTLS 1.2 Change Cipher Spec"></td>
+						<td class="dtls12 dtls13" title="DTLS Alert"></td>
+						<td class="dtls12 dtls13" title="DTLS Handshake"></td>
+						<td class="dtls12" title="DTLS 1.2 Application Data"></td>
+						<td title="DTLS 1.2 Deprecated Heartbeat"></td>
+						<td title="DTLS 1.2 CID (unsupported by browsers)"></td>
+						<td class="dtls12 dtls13" title="DTLS Ack"></td>
+						<td colspan="5" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">2x</th>
+						<td
+							class="dtls13"
+							title="DTLS 1.3 Unified Header"
+							colspan="16"
+						></td>
+					</tr>
+					<tr>
+						<th scope="row">3x</th>
+						<td colspan="16" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">40</th>
+						<th scope="row">0x-Fx</th>
+						<td class="turn quic" title="TURN ChannelData/QUIC" colspan=16></td>
+					</tr>
+					<tr>
+						<th scope="row" rowspan="3">41</th>
+						<th scope="row">0x-3x</th>
+						<td class="quic" title="QUIC" colspan="16"></td>
+					</tr>
+					<tr>
+						<th scope="row">4x</th>
+						<td class="quic" title="QUIC" colspan="3"></td>
+						<td class="sip quic" title="SIP ACK or QUIC"></td>
+						<td class="quic" title="QUIC" colspan="12"></td>
+					</tr>
+					<tr>
+						<th scope="row">4x-Fx</th>
+						<td class="quic" title="QUIC" colspan="16"></td>
+					</tr>
+					<tr>
+						<th scope="row" rowspan="3">42</th>
+						<th scope="row">0x-4x</th>
+						<td class="quic" title="QUIC" colspan="16"></td>
+					</tr>
+					<tr>
+						<th scope="row">5x</th>
+						<td class="quic" title="QUIC" colspan="10"></td>
+						<td class="sip quic" title="SIP BYE or QUIC"></td>
+						<td class="quic" title="QUIC" colspan="5"></td>
+					</tr>
+					<tr>
+						<th scope="row">6x-Fx</th>
+						<td class="quic" title="QUIC" colspan="16"></td>
+					</tr>
+					<tr>
+						<th scope="row">5x</th>
+						<th scope="row" rowspan="3"></th>
+						<td class="quic" title="QUIC" colspan="16" rowspan="3"></td>
+					</tr>
+					<tr>
+						<th scope="row">6x</th>
+					</tr>
+					<tr>
+						<th scope="row">7x</th>
+					</tr>
+					<tr>
+						<th rowspan="10">80-BF</th>
+						<th scope="row">0x|8x</th>
+						<td class="rtp" title="RTP pt=PCMU"></td>
+						<td colspan="2" title="Reserved"></td>
+						<td class="rtp" title="RTP pt=GSM"></td>
+						<td class="rtp" title="RTP pt=G723"></td>
+						<td colspan="2" class="rtp" title="RTP pt=DVI4"></td>
+						<td class="rtp" title="RTP pt=LPC"></td>
+						<td class="rtp" title="RTP pt=PCMA"></td>
+						<td class="rtp" title="RTP pt=G722"></td>
+						<td colspan="2" class="rtp" title="RTP pt=L16"></td>
+						<td class="rtp" title="RTP pt=QCELP"></td>
+						<td class="rtp" title="RTP pt=CN"></td>
+						<td class="rtp" title="RTP pt=MPA"></td>
+						<td class="rtp" title="RTP pt=G728"></td>
+					</tr>
+					<tr>
+						<th scope="row">1x|9x</th>
+						<td colspan="2" class="rtp" title="RTP pt=DVI4"></td>
+						<td class="rtp" title="RTP pt=G729"></td>
+						<td title="Reserved"></td>
+						<td colspan="5" title="Unassigned"></td>
+						<td class="rtp" title="RTP pt=CelB"></td>
+						<td class="rtp" title="RTP pt=JPEG"></td>
+						<td title="Unassigned"></td>
+						<td class="rtp" title="RTP pt=nv"></td>
+						<td colspan="2" title="Unassigned"></td>
+						<td class="rtp" title="RTP pt=h261"></td>
+					</tr>
+					<tr>
+						<th scope="row">2x|Ax</th>
+						<td class="rtp" title="RTP pt=MPV"></td>
+						<td class="rtp" title="RTP pt=MP2T"></td>
+						<td class="rtp" title="RTP pt=H263"></td>
+						<td colspan="13" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">3x|Bx</th>
+						<td colspan="16" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">4x</th>
+						<td colspan="8" title="Unassigned"></td>
+						<td colspan="5" title="Reserved for RTCP demux"></td>
+						<td colspan="3" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">5x</th>
+						<td colspan="16" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">Cx</th>
+						<td title="Reserved (Historic-FIR)"></td>
+						<td title="Reserved (Historic-NACK)"></td>
+						<td title="SMPTETC (SMPTE time-code mapping)"></td>
+						<td title="IJ (Extended inter-arrival jitter report)"></td>
+						<td colspan="4" title="Unassigned"></td>
+						<td class="rtcp" title="RTCP SR (Sender Report)"></td>
+						<td class="rtcp" title="RTCP RR (Receiver Report)"></td>
+						<td class="rtcp" title="RTCP SDES (Source Description)"></td>
+						<td class="rtcp" title="RTCP BYE"></td>
+						<td class="rtcp" title="RTCP APP"></td>
+						<td class="rtcp" title="RTCP RTPFB (Generic RTP Feedback)"></td>
+						<td class="rtcp" title="RTCP PSFB (Payload-specific)"></td>
+						<td class="rtcp" title="RTCP XR (Extended Report)"></td>
+					</tr>
+					<tr>
+						<th scope="row">Dx</th>
+						<td title="RTCP AVB"></td>
+						<td title="RTCP RSI (Receiver Summary Information)"></td>
+						<td title="RTCP TOKEN (Port Mapping)"></td>
+						<td title="RTCP IDMS Settings"></td>
+						<td title="RTCP RGRS (Reporting Group Reporting Sources)"></td>
+						<td title="RTCP SNM (Splicing Notification Message)"></td>
+						<td colspan="10" title="Unassigned"></td>
+					</tr>
+					<tr>
+						<th scope="row">6x|Ex</th>
+						<td
+							rowspan="2"
+							colspan="16"
+							class="rtp"
+							title="RTP pt=dynamic range"
+						></td>
+					</tr>
+					<tr>
+						<th scope="row">7x|Fx</th>
+					</tr>
+					<tr>
+						<th scope="row">Cx</th>
+						<th rowspan="4"></th>
+						<td colspan="16" rowspan="4" class="quic" title="QUIC"></td>
+					</tr>
+					<tr>
+						<th scope="row">Dx</th>
+					</tr>
+					<tr>
+						<th scope="row">Ex</th>
+					</tr>
+					<tr>
+						<th scope="row">Fx</th>
+					</tr>
+				</tbody>
+			</table>
+		</details>
+		<details name="demux-info">
+			<summary>Netfilter counters</summary>
+			<pre><code lang="NFT">table inet turn_stats {
+	counter proto_stun { }
+	counter proto_wireguard { }
+	counter proto_zrtp { }
+	counter proto_dtls { }
+	counter proto_dtls13 { }
+	counter proto_quic { }
+	counter proto_rtp { }
+	counter proto_rtcp { }
+	counter proto_unknown { }
+
+	chain forward {
+		type filter hook forward priority 15; policy accept;
+		meta l4proto != udp return
+		iifname != "turnserver" oifname != "turnserver" return
+
+		# Exact two-byte prefixes
+		counter name @th,64,16 map {
+			0x0001 : "proto_stun",
+			0x0100 : "proto_wireguard",
+			0x0101 : "proto_stun",
+			0x0111 : "proto_stun",
+			0x0200 : "proto_wireguard",
+			0x0300 : "proto_wireguard",
+			0x0400 : "proto_wireguard"
+		} return
+
+		# First byte alone decides
+		counter name @th,64,8 map {
+				0x10 : "proto_zrtp",
+				0x14-0x1a : "proto_dtls",
+				0x20-0x2f : "proto_dtls13",
+				0x40-0x7f : "proto_quic",
+				0xc0-0xff : "proto_quic"
+		} return
+
+		# RTP/RTCP: first byte 0x80-0xbf, classified by second byte
+		@th,64,8 0x80-0xbf counter name @th,72,8 map {
+				0x00-0x22 : "proto_rtp",
+				0x60-0x7f : "proto_rtp",
+				0x80-0xa2 : "proto_rtp",
+				0xc8-0xcf : "proto_rtcp",
+				0xe0-0xff : "proto_rtp"
+		} return
+
+		counter name "proto_unknown"
+	}
+}</code></pre>
+		</details>
+
+		
+
+		<h2>Usage</h2>
+
+		<img src="/img/2day.svg">
+		<img src="/img/2day-packets.svg">
+		<img src="/img/week.svg">
+		<img src="/img/2month.svg">
+		
+		<h2>Service status<noscript><font color="maroon"> [Unchecked]</font></noscript></h2>
+		<p>Technically this server is reachable by way too many urls.  I've trimmed the example configuration to what I consider to be a completely functional list.  Adding more urls won't increase your connection success rate, it will only explode the ICE candidate pairings and waste bandwidth.  But even though there's no reason to use these, I still want them to work for people who haven't changed their configuration yet.</p>
+		<ul>
+			<li>stun:turn.evan-brass.net<br>
+				<em>(Redundant, browsers will still gather srflx candidates from a turn: url)</em></li>
+			<li>turn:turn.evan-brass.net</li>
+			<li>turn:turn.evan-brass.net?transport=tcp</li>
+			<li>turns:turn.evan-brass.net?transport=tcp<br>
+				<em>(Redundant, TLS on :443 is more likely to get through firewalls so you don't need both.)</em></li>
+			<li>turns:turn.evan-brass.net:443?transport=tcp</li>
+			<li>turns:stun.evan-brass.net?transport=tcp<br>
+				<em>(Retired domain from before I decided to support TURN)</em></li>
+			<li>turn-4only.evan-brass.net?transport=tcp<br>
+				<em>(Debug / Troubleshooting domain that only resolves to an IPv4 address)</em></li>
+		</ul>
+		<p>This table is populated via a dedicated RTCPeerConnection for each supported TURN url.  Your browser makes two connections per domain, one from your local IPv4 address and one from your local IPv6 address (assuming you have both).</p>
+			<p>This server only gives out IPv6 addresses, so any IPv4 addresses should either be a srflx candidates or a related address.  Firefox and Chrome/libwebrtc have different behavior around the turn-4only domain.  Chrome just makes two IPv4 connections (seems like a bug?) where as Firefox makes one 4 and one 6 with the 6 producing a candidate error.  Neither behavior makes sense.</p>
+		<p>If there are any other errors, then the server is either down or being filtered by your firewall.</p>
+		<div>
 			<table id="status"></table>
-		</main>
+		</div>
+
+		<script defer type="module" src="status.js"></script>
 	</body>
 </html>
