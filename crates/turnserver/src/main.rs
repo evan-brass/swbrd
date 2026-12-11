@@ -14,12 +14,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use mio::{Events, Interest, Poll, Token, unix::SourceFd};
 use netlink::{
 	Netlink,
-	known::{NLA_F_NET_BYTEORDER, NLM_F_REQUEST},
-	netfilter::{
-		CTA_IP_V4_DST, CTA_IP_V4_SRC, CTA_IP_V6_DST, CTA_IP_V6_SRC, CTA_PROTO_DST_PORT,
-		CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_TUPLE_IP, CTA_TUPLE_ORIG, CTA_TUPLE_PROTO,
-		CTA_TUPLE_REPLY, CtOp, Netfilter, nfgenmsg,
-	},
+	netfilter::{self, CTA_TUPLE_ORIG, CTA_TUPLE_REPLY, CtOp, Netfilter, Tuple},
 	nlmsghdr,
 };
 use nix::{
@@ -33,9 +28,10 @@ use nix::{
 	},
 };
 use sha1::Sha1;
+use slab::Slab;
 use socket2::{Domain, Protocol, Socket, Type};
 use stun::{
-	Class, Request, RequestedTransport, Stun,
+	Class, Request, RequestedTransport, Stun, Txid,
 	bytes::BufMut,
 	errcode::{
 		ClientErr,
@@ -49,6 +45,175 @@ use tracing_subscriber::{EnvFilter, util::SubscriberInitExt};
 
 // ioctl to read how much data is unacked
 nix::ioctl_read_bad!(ioctl_tiocoutq, nix::libc::TIOCOUTQ, std::ffi::c_int);
+
+/// Cap on outstanding conntrack lookups. Allocates beyond this are dropped (the client will retransmit).
+const MAX_PENDING: usize = 1024;
+
+/// The local address a UDP request arrived on (IP_PKTINFO / IPV6_PKTINFO), echoed back so the response comes from the same IP
+#[derive(Clone, Copy)]
+enum PktInfo {
+	V4(in_pktinfo),
+	V6(in6_pktinfo),
+}
+impl PktInfo {
+	fn ip(&self) -> IpAddr {
+		match self {
+			Self::V4(pi) => Ipv4Addr::from_bits(u32::from_be(pi.ipi_addr.s_addr)).into(),
+			Self::V6(pi) => Ipv6Addr::from_octets(pi.ipi6_addr.s6_addr).into(),
+		}
+	}
+	fn cmsg(&self) -> ControlMessage<'_> {
+		match self {
+			Self::V4(pi) => ControlMessage::Ipv4PacketInfo(pi),
+			Self::V6(pi) => ControlMessage::Ipv6PacketInfo(pi),
+		}
+	}
+}
+
+/// A UDP Allocate waiting on the conntrack lookup of its pre-SNAT source address. Keyed in the slab by the netlink seq.
+struct PendingAllocate {
+	fd: RawFd,
+	id: Txid,
+	peer: SockaddrStorage,
+	pktinfo: PktInfo,
+	/// The reply tuple we asked conntrack about: replies that don't match it are stale
+	tuple: Tuple,
+	relayed: SocketAddr,
+	lifetime: u32,
+	authkey: Hmac<Sha1>,
+}
+
+/// Fill in a successful Allocate response (the caller appends MESSAGE-INTEGRITY)
+fn allocate_success(msg: &mut Stun, mapped: SocketAddr, relayed: SocketAddr, lifetime: u32) {
+	msg.clear();
+	msg.typ = Request::Allocate.success().into();
+	msg.append()
+		.put_typ(known::XOR_MAPPED_ADDRESS)
+		.put_xor_address(mapped);
+	msg.append().put_typ(known::LIFETIME).put_u32(lifetime);
+	msg.append()
+		.put_typ(known::XOR_RELAYED_ADDRESS)
+		.put_xor_address(relayed);
+}
+
+/// Send a STUN frame to `peer`, from the local address in `pktinfo` (UDP).
+/// Responses that would fill more than half the send buffer are dropped. Errors mean a stream should be closed.
+fn send_response(
+	fd: RawFd,
+	frame: &[u8],
+	pktinfo: Option<&PktInfo>,
+	peer: &SockaddrStorage,
+) -> Result<(), Errno> {
+	let buffer_size = SndBuf.get(&unsafe { BorrowedFd::borrow_raw(fd) })?;
+	let mut waiting = 0;
+	assert_eq!(
+		unsafe { ioctl_tiocoutq(fd, &mut waiting) }?,
+		0,
+		"TIOCOUTQ returned non-zero"
+	);
+	assert!(waiting >= 0, "Negative queue consumption?");
+	if waiting as usize + frame.len() > buffer_size / 2 {
+		info!("Dropping response due to send queueing");
+		return Ok(());
+	}
+
+	let cmsg = pktinfo.map(PktInfo::cmsg);
+	let mut start = 0;
+	while start < frame.len() {
+		let iov = [IoSlice::new(&frame[start..])];
+		match sendmsg(fd, &iov, cmsg.as_slice(), MsgFlags::empty(), Some(peer)) {
+			Err(Errno::EINTR | Errno::EAGAIN) => continue,
+			Err(e) => return Err(e),
+			Ok(n) => start += n,
+		}
+	}
+	Ok(())
+}
+
+/// Send a ctnetlink CT_GET for the conntrack entry whose reply direction is `tuple`, tagged with `seq`
+fn conntrack_get(sock: &Netlink, buf: &mut [u8], seq: u32, tuple: &Tuple) -> std::io::Result<()> {
+	let msg = netfilter::request(buf, CtOp::Get, tuple.family());
+	tuple.put(msg.append().put_typ(CTA_TUPLE_REPLY));
+	msg.seq.set(seq);
+	sock.send_raw(msg)
+}
+
+/// Drain the netlink socket, finishing the Allocates whose conntrack lookups have completed
+fn conntrack_replies(
+	sock: &Netlink,
+	nl_buffer: &mut [u8],
+	buffer: &mut [u8],
+	pending: &mut Slab<PendingAllocate>,
+) -> Result<()> {
+	loop {
+		let received = match sock.recv(nl_buffer) {
+			Ok(n) if n > nl_buffer.len() => {
+				warn!("Netlink message with length {n} was truncated, skipping.");
+				continue;
+			}
+			Ok(n) => n,
+			Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+			Err(e) if e.raw_os_error() == Some(nix::libc::ENOBUFS) => {
+				// Replies were dropped, so some lookups will never complete. Clients retransmit.
+				warn!(
+					"Netlink overrun: forgetting {} pending allocations",
+					pending.len()
+				);
+				pending.clear();
+				continue;
+			}
+			Err(e) => return Err(e.into()),
+		};
+
+		let mut offset = 0;
+		while let Ok(nlmsg) = nlmsghdr::<Netfilter>::ref_from_bytes(&nl_buffer[offset..received]) {
+			offset = offset.saturating_add(nlmsg.frame_length()).min(received);
+			let key = nlmsg.seq.get() as usize;
+			let Some(p) = pending.get(key) else {
+				continue;
+			};
+			let mapped = match nlmsg.body() {
+				netlink::Body::Msg(_, attrs) => {
+					let orig = attrs.get(CTA_TUPLE_ORIG).and_then(Tuple::parse);
+					let reply = attrs.get(CTA_TUPLE_REPLY).and_then(Tuple::parse);
+					if reply.is_some_and(|r| r != p.tuple) {
+						// The slot was reused after an overrun: this answers a forgotten lookup
+						continue;
+					}
+					orig.map(|o| o.src)
+				}
+				netlink::Body::Error(e) => {
+					warn!("Conntrack lookup for {:?} failed: {e:?}", p.tuple);
+					None
+				}
+				b => {
+					warn!("Unexpected netlink message matching our seq {b:?}");
+					continue;
+				}
+			};
+			let p = pending.remove(key);
+			let Some(mapped) = mapped else {
+				warn!(
+					"Conntrack response for {:?} is missing its original tuple",
+					p.tuple
+				);
+				continue;
+			};
+
+			// Rebuild the response header: the request is long gone from `buffer`
+			buffer[..2].copy_from_slice(Class::from(Request::Allocate.success()).as_bytes());
+			buffer[4..20].copy_from_slice(p.id.as_bytes());
+			let msg = Stun::try_mut_from_bytes(buffer).expect("valid STUN header");
+			allocate_success(msg, mapped, p.relayed, p.lifetime);
+			msg.append().put_integrity_sha1(p.authkey);
+			let frame_length = msg.frame_length();
+			if let Err(e) = send_response(p.fd, &buffer[..frame_length], Some(&p.pktinfo), &p.peer)
+			{
+				info!("sendmsg error {e}");
+			}
+		}
+	}
+}
 
 fn main() -> Result<()> {
 	let ts = tracing_subscriber::fmt::Subscriber::builder()
@@ -94,7 +259,9 @@ fn main() -> Result<()> {
 		.build_sync()?;
 
 	// Netlink socket to query conntrack
-	let mut sock_netlink = Netlink::new(nix::libc::NETLINK_NETFILTER)?;
+	let sock_netlink = Netlink::new(nix::libc::NETLINK_NETFILTER)?;
+	sock_netlink.set_nonblocking(true)?;
+	let mut pending = Slab::<PendingAllocate>::with_capacity(MAX_PENDING);
 
 	// 0.0.0.0:8743/udp, 0.0.0.0:3478/udp, [::]:3478/udp?v6-only, [::]:3478/tcp
 	let sock_stateless = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -144,6 +311,7 @@ fn main() -> Result<()> {
 		Ok(())
 	}
 	register(&poll, sock_netlink.as_raw_fd())?;
+	let netlink_token = Token(sock_netlink.as_raw_fd() as usize);
 	register(&poll, tun.as_raw_fd())?;
 	let tun_token = Token(tun.as_raw_fd() as usize);
 	register(&poll, sock_stateless.as_raw_fd())?;
@@ -165,11 +333,15 @@ fn main() -> Result<()> {
 				do_accept = true;
 				continue;
 			}
+			if e.token() == netlink_token {
+				conntrack_replies(&sock_netlink, &mut nl_buffer, &mut buffer, &mut pending)?;
+				continue;
+			}
 			let fd = e.token().0 as RawFd;
 			let is_tcp = fd_net_hosts.contains(&(fd as u32));
 
 			let mut do_dispose = e.is_error() || e.is_read_closed() || e.is_write_closed();
-			'request: loop {
+			loop {
 				// SAFETY: Always perform at least one syscall to check for closed sockets (EBADF) before double closing in do_dispose
 				let mut iov = [IoSliceMut::new(&mut buffer)];
 				// Responses have to come from the same IP that the request was sent to
@@ -215,38 +387,17 @@ fn main() -> Result<()> {
 				} = received_msg;
 
 				// For UDP clients, send the response via the same local IP they used to contact us
-				// I'm not exactly sure how nix fucked this API up so bad. It's borderline "just call the syscalls manually" bad.
-				// The linux CMSG crap breeds bullshit I suppose.
-				// control_out isn't even the real CMSG buffer, it's a temporary list that nix's sendmsg assembles into its own internal Vec.
-				let pi4;
-				let pi6;
-				let mut receiver = None;
-				let mut control_out = Vec::with_capacity(1);
 				let is_stateless = fd == sock_stateless.as_raw_fd();
 				let local_port = if is_stateless { 8743 } else { 3478 };
-				for cmsg in received_msg.cmsgs()? {
-					match cmsg {
-						ControlMessageOwned::Ipv4PacketInfo(pi) => {
-							receiver = Some(SocketAddr::new(
-								Ipv4Addr::from_bits(u32::from_be(pi.ipi_addr.s_addr)).into(),
-								local_port,
-							));
-							pi4 = pi;
-							control_out.push(ControlMessage::Ipv4PacketInfo(&pi4));
-							break;
-						}
-						ControlMessageOwned::Ipv6PacketInfo(pi) => {
-							receiver = Some(SocketAddr::new(
-								Ipv6Addr::from_octets(pi.ipi6_addr.s6_addr).into(),
-								local_port,
-							));
-							pi6 = pi;
-							control_out.push(ControlMessage::Ipv6PacketInfo(&pi6));
-							break;
-						}
-						_ => warn!("Unused control message {cmsg:?}"),
+				let pktinfo = received_msg.cmsgs()?.find_map(|cmsg| match cmsg {
+					ControlMessageOwned::Ipv4PacketInfo(pi) => Some(PktInfo::V4(pi)),
+					ControlMessageOwned::Ipv6PacketInfo(pi) => Some(PktInfo::V6(pi)),
+					_ => {
+						warn!("Unused control message {cmsg:?}");
+						None
 					}
-				}
+				});
+				let receiver = pktinfo.map(|pi| SocketAddr::new(pi.ip(), local_port));
 
 				// Reconstitute the peer address
 				let address = address.unwrap();
@@ -429,154 +580,43 @@ fn main() -> Result<()> {
 					// Bad integrity = 403
 					_ if !integrity => error = Some((ClientErr::Forbidden.into(), format!(""))),
 					Request::Allocate => {
-						msg.clear();
-						msg.typ = method.success().into();
-
-						let nlmsg = nlmsghdr::<Netfilter>::mut_from_bytes(&mut nl_buffer).unwrap();
-						nlmsg.typ.set(Netfilter::Ct(CtOp::Get).into());
-						nlmsg.flags.set(NLM_F_REQUEST);
-						nlmsg.clear();
-
-						// If we have a local address, then this must be UDP and we must un-nat the src address
-						let xor_mapped = match (sender, receiver) {
-							(_, None) => sender, // TCP Allocation
-							(_, _) if is_stateless => sender,
-							(sender, Some(receiver)) => {
-								nlmsg.put_header(&nfgenmsg {
-									family: match sender.ip() {
-										IpAddr::V4(_) => netlink::netfilter::Family::IPv4,
-										IpAddr::V6(_) => netlink::netfilter::Family::IPv6,
-									},
-									ver: 0,
-									pad1: [0, 0],
+						let relayed = SocketAddr::new(relayed_ip.into(), sender.port());
+						match (receiver, pktinfo) {
+							// NAT'd UDP: the sender is our SNAT address, so recover the client's real one from conntrack and respond later
+							(Some(receiver), Some(pktinfo)) if !is_stateless => {
+								if pending.len() >= MAX_PENDING {
+									warn!("Too many pending conntrack lookups, dropping Allocate");
+									continue;
+								}
+								let entry = pending.vacant_entry();
+								// Conntrack's reply direction runs from us back to the SNAT address
+								let tuple = Tuple {
+									proto: nix::libc::IPPROTO_UDP as u8,
+									src: receiver,
+									dst: sender,
+								};
+								let seq = entry.key() as u32;
+								if let Err(e) =
+									conntrack_get(&sock_netlink, &mut nl_buffer, seq, &tuple)
+								{
+									warn!("Conntrack lookup failed to send: {e}");
+									continue;
+								}
+								entry.insert(PendingAllocate {
+									fd,
+									id: msg.id,
+									peer: address,
+									pktinfo,
+									tuple,
+									relayed,
+									lifetime,
+									authkey: authkey.take().expect("checked above"),
 								});
-
-								// The reply direction is local->srnat because we
-								let mut reply = nlmsg.append();
-								reply.put_typ(CTA_TUPLE_REPLY);
-								let mut ip = reply.nest();
-								ip.put_typ(CTA_TUPLE_IP);
-								match (sender.ip(), receiver.ip()) {
-									(IpAddr::V4(sender), IpAddr::V4(receiver)) => {
-										ip.nest()
-											.put_typ(CTA_IP_V4_SRC)
-											.put_slice(&receiver.octets());
-										ip.nest()
-											.put_typ(CTA_IP_V4_DST)
-											.put_slice(&sender.octets());
-									}
-									(IpAddr::V6(sender), IpAddr::V6(receiver)) => {
-										ip.nest()
-											.put_typ(CTA_IP_V6_SRC)
-											.put_slice(&receiver.octets());
-										ip.nest()
-											.put_typ(CTA_IP_V6_DST)
-											.put_slice(&sender.octets());
-									}
-									_ => {
-										return Err(eyre!(
-											"Corruption: Mismatched local and remote addresses"
-										));
-									}
-								}
-								drop(ip);
-								let mut proto = reply.nest();
-								proto.put_typ(CTA_TUPLE_PROTO);
-								proto
-									.nest()
-									.put_typ(CTA_PROTO_NUM)
-									.put_u8(nix::libc::IPPROTO_UDP as u8);
-								proto
-									.nest()
-									.put_typ(CTA_PROTO_SRC_PORT)
-									.put_u16(receiver.port());
-								proto
-									.nest()
-									.put_typ(CTA_PROTO_DST_PORT)
-									.put_u16(sender.port());
-								drop(proto);
-								drop(reply);
-
-								let seq = sock_netlink.send(nlmsg)?;
-
-								loop {
-									let _ = match sock_netlink.recv(&mut nl_buffer) {
-										Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-										Ok(message_len) if message_len > nl_buffer.len() => {
-											warn!(
-												"Netlink message with length {message_len} was truncated, skipping."
-											);
-											continue;
-										}
-										v => v?,
-									};
-									let nlmsg =
-										nlmsghdr::<Netfilter>::mut_from_bytes(&mut nl_buffer)
-											.unwrap();
-									if nlmsg.seq != seq {
-										continue;
-									}
-									match nlmsg.body() {
-										netlink::Body::Msg(_, attrs) => {
-											let errmsg = format_args!(
-												"Conntrack response has missing attributes {attrs:?}"
-											);
-											let orig = attrs
-												.clone()
-												.find(|a| a.typ() == CTA_TUPLE_ORIG)
-												.ok_or_eyre(std::fmt::format(errmsg))?;
-											let ip = orig
-												.nested()
-												.find(|a| a.typ() == CTA_TUPLE_IP)
-												.ok_or_eyre(std::fmt::format(errmsg))?;
-											let ip = match sender.ip() {
-												IpAddr::V4(_) => Ipv4Addr::from_octets(
-													ip.nested()
-														.find(|a| a.typ() == CTA_IP_V4_SRC)
-														.ok_or_eyre(std::fmt::format(errmsg))?
-														.value
-														.try_into()?,
-												)
-												.into(),
-												IpAddr::V6(_) => Ipv6Addr::from_octets(
-													ip.nested()
-														.find(|a| a.typ() == CTA_IP_V6_SRC) // TODO: Doesn't this need to have NET_BYTEORDER crap?
-														.ok_or_eyre(std::fmt::format(errmsg))?
-														.value
-														.try_into()?,
-												)
-												.into(),
-											};
-											let port = orig
-												.nested()
-												.find(|a| a.typ() == CTA_TUPLE_PROTO)
-												.ok_or_eyre(std::fmt::format(errmsg))?
-												.nested()
-												.find(|a| a.typ() == CTA_PROTO_SRC_PORT)
-												.ok_or_eyre(std::fmt::format(errmsg))?
-												.value
-												.try_into()?;
-											let port = u16::from_be_bytes(port);
-											break SocketAddr::new(ip, port);
-										}
-										b => {
-											warn!(
-												"Unexpected netlink message matching our seq {b:?}"
-											);
-											continue 'request;
-										}
-									}
-								}
+								continue;
 							}
-						};
-
-						msg.append()
-							.put_typ(known::XOR_MAPPED_ADDRESS)
-							.put_xor_address(xor_mapped);
-						msg.append().put_typ(known::LIFETIME).put_u32(lifetime);
-						msg.append()
-							.put_typ(known::XOR_RELAYED_ADDRESS)
-							.put_xor_address(SocketAddr::new(relayed_ip.into(), sender.port()));
+							// TCP / stateless: the sender is the client
+							_ => allocate_success(msg, sender, relayed, lifetime),
+						}
 					}
 					_ => continue,
 				}
@@ -607,39 +647,11 @@ fn main() -> Result<()> {
 
 				// Send the response
 				let frame_length = msg.frame_length();
-
-				// Check to make sure we're not overfilling the send buffer
-				let buffer_size = SndBuf.get(&unsafe { BorrowedFd::borrow_raw(fd) })?;
-				let safe_size = buffer_size / 2;
-				let mut waiting = 0;
-				assert_eq!(
-					unsafe { ioctl_tiocoutq(fd, &mut waiting) }?,
-					0,
-					"TIOCOUTQ returned non-zero"
-				);
-				assert!(waiting >= 0, "Negative queue consumption?");
-				let if_sent_size = waiting as usize + frame_length;
-				if if_sent_size > safe_size {
-					info!("Dropping response due to TCP queueing");
-					continue;
-				}
-
-				// TODO: For TCP clients, verify that we wouldn't overfill (past 1/2) socket's send buffer
-				let mut start = 0;
-
-				while start < frame_length {
-					let iov = &[IoSlice::new(&buffer[start..frame_length])];
-					let written =
-						match sendmsg(fd, iov, &control_out, MsgFlags::empty(), Some(&address)) {
-							Err(Errno::EINTR | Errno::EAGAIN) => continue,
-							Err(e) => {
-								info!("sndmsg error {e}");
-								do_dispose = true;
-								break;
-							}
-							Ok(n) => n,
-						};
-					start += written;
+				if let Err(e) =
+					send_response(fd, &buffer[..frame_length], pktinfo.as_ref(), &address)
+				{
+					info!("sendmsg error {e}");
+					do_dispose = true;
 				}
 			}
 

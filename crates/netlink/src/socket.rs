@@ -47,12 +47,36 @@ impl Netlink {
 		Ok(())
 	}
 
+	/// Set or clear O_NONBLOCK. When set, `recv` returns `ErrorKind::WouldBlock` once the queue is drained.
+	pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+		let fd = self.fd.as_raw_fd();
+		let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+		if flags < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		let flags = if nonblocking {
+			flags | libc::O_NONBLOCK
+		} else {
+			flags & !libc::O_NONBLOCK
+		};
+		if unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } < 0 {
+			return Err(io::Error::last_os_error());
+		}
+		Ok(())
+	}
+
 	/// Stamps the message with the next sequence number and a pid of 0 (kernel assigned), then sends it.
 	/// Returns the sequence number so the caller can match replies.
 	pub fn send<P: Protocol>(&mut self, msg: &mut nlmsghdr<P>) -> io::Result<u32> {
 		self.seq = self.seq.wrapping_add(1);
 		msg.seq.set(self.seq);
 		msg.pid.set(0);
+		self.send_raw(msg)?;
+		Ok(self.seq)
+	}
+
+	/// Sends the message as is: the caller picks the sequence number (e.g. a key identifying the pending request).
+	pub fn send_raw<P: Protocol>(&self, msg: &nlmsghdr<P>) -> io::Result<()> {
 		let len = msg.len() as usize;
 		let Some(bytes) = msg.as_bytes().get(..len) else {
 			panic!("Corruption: message length exceeds buffer");
@@ -60,7 +84,7 @@ impl Netlink {
 		loop {
 			let ret = unsafe { libc::send(self.fd.as_raw_fd(), bytes.as_ptr().cast(), len, 0) };
 			if ret >= 0 {
-				return Ok(self.seq);
+				return Ok(());
 			}
 			let err = io::Error::last_os_error();
 			if err.kind() != io::ErrorKind::Interrupted {

@@ -333,6 +333,10 @@ impl<'i> Attrs<'i> {
 	pub fn remaining(&self) -> &'i [u8] {
 		self.rest
 	}
+	/// The first attribute of the given type (flags masked off)
+	pub fn get(&self, typ: u16) -> Option<&'i nlattr> {
+		self.clone().find(|a| a.typ() == typ)
+	}
 }
 impl<'i> Iterator for Attrs<'i> {
 	type Item = &'i nlattr;

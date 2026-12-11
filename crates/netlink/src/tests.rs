@@ -214,6 +214,41 @@ fn overflow_panics() {
 	msg.append().put_slice(&[0; 8]);
 }
 
+#[test]
+fn conntrack_tuple_roundtrip() {
+	use crate::netfilter::{self, CTA_TUPLE_REPLY, CtOp, Family, Netfilter, Tuple};
+	let tuples = [
+		Tuple {
+			proto: 17,
+			src: "198.18.0.1:3478".parse().unwrap(),
+			dst: "192.0.2.7:51000".parse().unwrap(),
+		},
+		Tuple {
+			proto: 17,
+			src: "[2001:db8::1]:3478".parse().unwrap(),
+			dst: "[::6666:198.19.0.9]:40000".parse().unwrap(),
+		},
+	];
+	for tuple in tuples {
+		let mut buf = [0u8; 256];
+		let msg = netfilter::request(&mut buf, CtOp::Get, tuple.family());
+		tuple.put(msg.append().put_typ(CTA_TUPLE_REPLY));
+		let len = msg.len() as usize;
+
+		let msg = nlmsghdr::<Netfilter>::ref_from_bytes(&buf[..len]).unwrap();
+		let Body::Msg(hdr, attrs) = msg.body() else {
+			panic!("expected a message")
+		};
+		assert!(matches!(
+			(hdr.family, tuple.family()),
+			(Family::IPv4, Family::IPv4) | (Family::IPv6, Family::IPv6)
+		));
+		let attr = attrs.get(CTA_TUPLE_REPLY).unwrap();
+		assert!(attr.is_nested());
+		assert_eq!(Tuple::parse(attr), Some(tuple));
+	}
+}
+
 #[cfg(feature = "socket")]
 mod route {
 	use super::*;
