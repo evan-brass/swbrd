@@ -11,6 +11,7 @@ md5 = "0.8.1"
 mio = { version = "1.2.4", features = ["os-ext", "os-poll"] }
 netlink = { path = "../netlink", features = ["socket"] }
 nix = { version = "0.31.3", features = ["socket", "uio"] }
+quinn-udp = "0.6.3"
 sha1 = "0.11.0"
 slab = "0.4.12"
 socket2 = { version = "0.6.5", features = ["all"] }

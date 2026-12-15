@@ -1,21 +1,38 @@
 <!doctype html>
 <script src="/livereload.js"></script>
-<script type="module">
-	const config = {
-		iceServers: [
+<script>
+	function state(transitions) {
+		return new Promise((res) => {
+			for (const ev in transitions) {
+				const target = transitions[ev];
+				if ((!target) instanceof EventTarget)
+					throw new Error("state only works on EventTargets");
+				target.addEventListener(ev, res, { once: true });
+			}
+		});
+	}
+</script>
+<script id="webrtc-config" type="application/json">
+	{
+		"iceServers": [
 			{
-				urls: [
+				"urls": [
 					"turn:192.168.10.200",
 					"turn:192.168.10.200:8743",
 					"turn:192.168.10.200?transport=tcp",
 					"turn:[2001:470:eb23::200]",
-					"turn:[2001:470:eb23::200]?transport=tcp",
+					"turn:[2001:470:eb23::200]?transport=tcp"
 				],
-				username: "user",
-				credential: "password",
-			},
-		],
-	};
+				"username": "user",
+				"credential": "password"
+			}
+		]
+	}
+</script>
+
+<!-- Allocation Testing -->
+<script type="_module">
+	const config = JSON.parse(document.getElementById('webrtc-config').textContent);
 	const t = new RTCPeerConnection(config);
 	t.addEventListener("icecandidate", ({ candidate }) => {
 		if (!["relay", "srflx"].includes(candidate?.type)) return;
@@ -25,4 +42,33 @@
 	t.addEventListener("icecandidateerror", console.error);
 	t.createDataChannel("");
 	await t.setLocalDescription();
+</script>
+
+<!-- Relay Testing -->
+<script type="module">
+	const config = {
+		...JSON.parse(document.getElementById("webrtc-config").textContent),
+		iceTransportPolicy: "relay", // Force relaying to test
+	};
+	const a = new RTCPeerConnection(config);
+	const b = new RTCPeerConnection(config);
+
+	a.addEventListener(
+		"connectionstatechange",
+		({ target: { connectionState } }) => console.log(connectionState),
+	);
+
+	a.createDataChannel("");
+	await a.setLocalDescription();
+
+	while (a.iceGatheringState != "complete")
+		await state({ icegatheringstatechange: a });
+
+	await b.setRemoteDescription(a.localDescription);
+	await b.setLocalDescription();
+
+	while (b.iceGatheringState != "complete")
+		await state({ icegatheringstatechange: b });
+
+	await a.setRemoteDescription(b.localDescription);
 </script>
