@@ -1,4 +1,5 @@
-//! Just enough IPv6, UDP and ICMPv6 to relay datagrams through the TUN device (no extension headers).
+//! Just enough IPv6, UDP and ICMPv6 to relay datagrams through the TUN device (no extension headers), and the
+//! virtio_net_hdr that describes offloads in front of each packet.
 
 use std::net::{Ipv6Addr, SocketAddrV6};
 
@@ -14,6 +15,59 @@ pub const IPV6_MIN_MTU: usize = 1280;
 pub const ICMP6_DST_UNREACH: u8 = 1;
 pub const ICMP6_PACKET_TOO_BIG: u8 = 2;
 pub const ICMP6_PARAM_PROB: u8 = 4;
+
+/// The headers in front of a relayed payload
+pub const UDP6_HDRS: usize = IPV6_HDR + UDP_HDR;
+
+/// What a packet read from the TUN leaves for us to do (a subset of struct virtio_net_hdr)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Vnet {
+	/// The checksum is known to be good, or was never completed because the packet didn't leave this machine
+	pub checksum_ok: bool,
+	/// The UDP payload is several datagrams of this size (the last one may be shorter)
+	pub segment: Option<usize>,
+}
+impl Vnet {
+	pub const LEN: usize = 10;
+	const F_NEEDS_CSUM: u8 = 1;
+	const F_DATA_VALID: u8 = 2;
+	const GSO_NONE: u8 = 0;
+	const GSO_UDP_L4: u8 = 5;
+
+	/// Split a read into this header and its packet. Returns None for segmentation types we have no use for (TCP).
+	pub fn parse(read: &[u8]) -> Option<(Self, &[u8])> {
+		let (header, packet) = read.split_first_chunk::<{ Self::LEN }>()?;
+		let size = u16::from_ne_bytes([header[4], header[5]]) as usize;
+		let segment = match header[1] {
+			Self::GSO_NONE => None,
+			Self::GSO_UDP_L4 if size > 0 => Some(size),
+			_ => return None,
+		};
+		let checksum_ok = header[0] & (Self::F_NEEDS_CSUM | Self::F_DATA_VALID) != 0;
+		Some((
+			Self {
+				checksum_ok,
+				segment,
+			},
+			packet,
+		))
+	}
+
+	/// The header for a packet from `write_udp6_headers`: the kernel completes the checksum, and splits the payload into
+	/// datagrams of `segment` bytes
+	pub fn udp6(segment: Option<usize>) -> [u8; Self::LEN] {
+		let mut header = [0; Self::LEN];
+		header[0] = Self::F_NEEDS_CSUM;
+		if let Some(segment) = segment {
+			header[1] = Self::GSO_UDP_L4;
+			header[2..4].copy_from_slice(&(UDP6_HDRS as u16).to_ne_bytes());
+			header[4..6].copy_from_slice(&(segment as u16).to_ne_bytes());
+		}
+		header[6..8].copy_from_slice(&(IPV6_HDR as u16).to_ne_bytes()); // Where the checksum starts
+		header[8..10].copy_from_slice(&6_u16.to_ne_bytes()); // Where to put it, from there
+		header
+	}
+}
 
 /// One's complement sum of big-endian 16 bit words (an odd trailing byte is padded with zero)
 fn sum(acc: u64, bytes: &[u8]) -> u64 {
@@ -34,11 +88,15 @@ fn fold(mut acc: u64) -> u16 {
 	acc as u16
 }
 
+fn pseudo_header_sum(src: &Ipv6Addr, dst: &Ipv6Addr, proto: u8, len: usize) -> u64 {
+	let len = len as u64;
+	let acc = sum(sum(0, &src.octets()), &dst.octets()) + (len >> 16) + (len & 0xffff);
+	acc + proto as u64
+}
+
 /// Folded sum of the IPv6 pseudo-header and an upper-layer packet. 0xffff when a received checksum is valid.
 fn l4_sum(src: &Ipv6Addr, dst: &Ipv6Addr, proto: u8, l4: &[u8]) -> u16 {
-	let len = l4.len() as u64;
-	let acc = sum(sum(0, &src.octets()), &dst.octets()) + (len >> 16) + (len & 0xffff);
-	fold(sum(acc + proto as u64, l4))
+	fold(sum(pseudo_header_sum(src, dst, proto, l4.len()), l4))
 }
 
 /// The checksum to write: a computed 0 is sent as 0xffff (0 means "no checksum", which IPv6 forbids for UDP)
@@ -92,7 +150,22 @@ fn write_udp6_part(
 	Some(written)
 }
 
+/// Write the headers of an IPv6 UDP packet with `len` bytes of payload. The checksum is left for the kernel to complete
+/// (see `Vnet::udp6`). `len` must fit a UDP length.
+pub fn write_udp6_headers(
+	buf: &mut [u8; UDP6_HDRS],
+	src: SocketAddrV6,
+	dst: SocketAddrV6,
+	tclass: u8,
+	len: usize,
+) {
+	write_udp6_part(buf, src, dst, tclass, len, &[]).expect("a length that fits");
+	let sum = pseudo_header_sum(src.ip(), dst.ip(), IPPROTO_UDP, UDP_HDR + len);
+	buf[IPV6_HDR + 6..].copy_from_slice(&fold(sum).to_be_bytes());
+}
+
 /// Write an IPv6 UDP datagram into `buf`. Returns its length, or None if it doesn't fit.
+#[cfg(test)]
 pub fn write_udp6(
 	buf: &mut [u8],
 	src: SocketAddrV6,
@@ -178,8 +251,8 @@ fn parse_ipv6(pkt: &[u8]) -> Option<(u8, u8, Ipv6Addr, Ipv6Addr, &[u8])> {
 }
 
 /// Parse a packet read from the TUN. Returns None for anything else (other protocols, extension headers, ICMPv6
-/// informational messages) or if it is truncated or fails its checksum.
-pub fn parse(pkt: &[u8]) -> Option<Packet<'_>> {
+/// informational messages) or if it is truncated or fails its checksum (unless `checksum_ok` says not to look).
+pub fn parse(pkt: &[u8], checksum_ok: bool) -> Option<Packet<'_>> {
 	let (tclass, proto, src, dst, l4) = parse_ipv6(pkt)?;
 	if l4.len() + IPV6_HDR != u16::from_be_bytes([pkt[4], pkt[5]]) as usize + IPV6_HDR {
 		return None; // Truncated
@@ -189,7 +262,8 @@ pub fn parse(pkt: &[u8]) -> Option<Packet<'_>> {
 		IPPROTO_UDP => {
 			let udp_len = port(l4.get(..UDP_HDR)?, 4) as usize;
 			let udp = l4.get(..udp_len).filter(|_| udp_len >= UDP_HDR)?;
-			if port(udp, 6) == 0 || l4_sum(&src, &dst, IPPROTO_UDP, udp) != 0xffff {
+			let valid = || port(udp, 6) != 0 && l4_sum(&src, &dst, IPPROTO_UDP, udp) == 0xffff;
+			if !checksum_ok && !valid() {
 				return None;
 			}
 			Some(Packet::Udp {
@@ -203,7 +277,7 @@ pub fn parse(pkt: &[u8]) -> Option<Packet<'_>> {
 			let typ = *l4.first()?;
 			if !(ICMP6_DST_UNREACH..=ICMP6_PARAM_PROB).contains(&typ)
 				|| l4.len() < ICMP_HDR
-				|| l4_sum(&src, &dst, IPPROTO_ICMPV6, l4) != 0xffff
+				|| (!checksum_ok && l4_sum(&src, &dst, IPPROTO_ICMPV6, l4) != 0xffff)
 			{
 				return None;
 			}
@@ -248,7 +322,7 @@ mod tests {
 				tclass: 0b10,
 				payload,
 			};
-			assert_eq!(parse(&buf[..len]), Some(expected));
+			assert_eq!(parse(&buf[..len], false), Some(expected));
 			// Trailing bytes past the IPv6 payload length are ignored
 			let expected = Packet::Udp {
 				src,
@@ -256,7 +330,7 @@ mod tests {
 				tclass: 0b10,
 				payload,
 			};
-			assert_eq!(parse(&buf[..len + 4]), Some(expected));
+			assert_eq!(parse(&buf[..len + 4], false), Some(expected));
 		}
 	}
 
@@ -268,9 +342,9 @@ mod tests {
 		for i in [8, 30, 40, 50] {
 			let mut bad = buf;
 			bad[i] ^= 0x10;
-			assert_eq!(parse(&bad[..len]), None, "byte {i}");
+			assert_eq!(parse(&bad[..len], false), None, "byte {i}");
 		}
-		assert_eq!(parse(&buf[..len - 1]), None, "truncated");
+		assert_eq!(parse(&buf[..len - 1], false), None, "truncated");
 	}
 
 	/// fe80::1.1234 > fe80::2.5678, payload "abc": checksum computed independently (RFC 1071 sum in Python)
@@ -281,7 +355,7 @@ mod tests {
 		let mut buf = [0u8; 64];
 		let len = write_udp6(&mut buf, src, dst, 0, b"abc").unwrap();
 		assert_eq!(&buf[46..48], &0x2371_u16.to_be_bytes());
-		assert!(parse(&buf[..len]).is_some());
+		assert!(parse(&buf[..len], false).is_some());
 	}
 
 	/// An error we write parses back to the quoted addresses, whether or not the quote is truncated
@@ -316,7 +390,54 @@ mod tests {
 				src: peer,
 				dst: relayed,
 			};
-			assert_eq!(parse(&buf[..len]), Some(expected), "total {total}");
+			assert_eq!(parse(&buf[..len], false), Some(expected), "total {total}");
 		}
+	}
+
+	/// What the kernel does with our headers: finishing the checksum makes a valid packet
+	#[test]
+	fn partial_checksum() {
+		let (src, dst) = addrs();
+		for payload in [&b""[..], b"odd", &[0xa5; 1000]] {
+			let mut buf = vec![0; UDP6_HDRS];
+			let headers = buf.first_chunk_mut().unwrap();
+			write_udp6_headers(headers, src, dst, 0b01, payload.len());
+			buf.extend_from_slice(payload);
+			assert_eq!(parse(&buf, false), None);
+			assert!(parse(&buf, true).is_some());
+
+			let vnet = Vnet::udp6(None);
+			let start = u16::from_ne_bytes([vnet[6], vnet[7]]) as usize;
+			let at = start + u16::from_ne_bytes([vnet[8], vnet[9]]) as usize;
+			let complete = !fold(sum(0, &buf[start..]));
+			buf[at..at + 2].copy_from_slice(&complete.to_be_bytes());
+			let expected = Packet::Udp {
+				src,
+				dst,
+				tclass: 0b01,
+				payload,
+			};
+			assert_eq!(parse(&buf, false), Some(expected));
+		}
+	}
+
+	#[test]
+	fn vnet_headers() {
+		for segment in [None, Some(1200)] {
+			let mut read = Vnet::udp6(segment).to_vec();
+			read.extend_from_slice(b"packet");
+			let expected = Vnet {
+				checksum_ok: true,
+				segment,
+			};
+			assert_eq!(Vnet::parse(&read), Some((expected, &b"packet"[..])));
+		}
+		let plain = Vnet {
+			checksum_ok: false,
+			segment: None,
+		};
+		assert_eq!(Vnet::parse(&[0; 10]), Some((plain, &b""[..])));
+		assert_eq!(Vnet::parse(&[0; 9]), None);
+		assert_eq!(Vnet::parse(&[0, 4, 0, 0, 1, 1, 0, 0, 0, 0]), None, "TCP");
 	}
 }

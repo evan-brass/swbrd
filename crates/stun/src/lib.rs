@@ -15,10 +15,11 @@ use sha1::Sha1;
 pub use zerocopy;
 use zerocopy::{
 	AlignedTryCastError, ConvertError, FromBytes, Immutable, IntoBytes, KnownLayout, SplitAt,
-	TryFromBytes, Unaligned, network_endian::U16, try_transmute,
+	TryFromBytes, Unalign, Unaligned, network_endian::U16, try_transmute,
 };
 
 pub mod addr;
+pub mod channel;
 pub mod errcode;
 pub mod fixed;
 pub mod known;
@@ -38,6 +39,8 @@ pub enum Class {
 )]
 pub enum Request {
 	Bind = 0x01,
+	/// A keepalive: never answered
+	BindIndication = 0x11,
 	Allocate = 0x03,
 	Refresh = 0x04,
 	Send = 0x16,
@@ -94,11 +97,12 @@ pub enum Txid {
 }
 
 #[repr(C)]
-#[derive(Debug, PartialEq, Eq, KnownLayout, TryFromBytes, IntoBytes, SplitAt)]
+#[derive(KnownLayout, Unaligned, TryFromBytes, IntoBytes, SplitAt)]
 pub struct Stun {
 	pub typ: Class,
 	length: Cell<U16>,
-	pub id: Txid,
+	/// Unaligned, because a message can follow ChannelData of any length in a batch of datagrams (UDP GRO)
+	pub id: Unalign<Txid>,
 	body: [[u8; 4]],
 }
 impl Stun {
@@ -306,10 +310,10 @@ impl AttrWriter<'_> {
 	pub fn put_xor_address(&mut self, addr: SocketAddr) -> &mut Self {
 		match addr {
 			SocketAddr::V4(v4) => {
-				self.put_slice(addr::Addr::from(v4).xor(&self.prefix.id).as_bytes())
+				self.put_slice(addr::Addr::from(v4).xor(&self.prefix.id.get()).as_bytes())
 			}
 			SocketAddr::V6(v6) => {
-				self.put_slice(addr::Addr::from(v6).xor(&self.prefix.id).as_bytes())
+				self.put_slice(addr::Addr::from(v6).xor(&self.prefix.id.get()).as_bytes())
 			}
 		}
 		self
@@ -335,5 +339,39 @@ impl From<Transport> for RequestedTransport {
 			proto,
 			pad1: [0; 3],
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn any_alignment() {
+		let request = [
+			0x00, 0x01, 0, 8, 0x21, 0x12, 0xA4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+			12, // Header
+			0x00, 0x0D, 0, 4, 0, 0, 2, 88, // LIFETIME
+		];
+		for offset in 0..4 {
+			let mut buf = [0xff; 32];
+			let frame = &mut buf[offset..offset + request.len()];
+			frame.copy_from_slice(&request);
+			let msg = Stun::try_mut_from_bytes(frame).unwrap();
+			assert_eq!(msg.typ, Request::Bind.into());
+			assert_eq!(
+				msg.id.get(),
+				Txid::Magic([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+			);
+			assert_eq!(msg.frame_length(), request.len());
+			let (_, attr) = msg.into_iter().next().unwrap();
+			assert_eq!(
+				(attr.typ, &attr.value),
+				(known::LIFETIME, &[0, 0, 2, 88][..])
+			);
+		}
+		let mut bad = request;
+		bad[6] = 0;
+		assert!(Stun::try_mut_from_bytes(&mut bad).is_err(), "wrong cookie");
 	}
 }

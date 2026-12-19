@@ -8,7 +8,12 @@ A Linux-only TURN server (STUN/TURN over UDP and TCP on port 3478) written as a 
 
 - `crates/stun`: `no_std`, zero-copy STUN/TURN message encoding and decoding (only the TURN extensions needed for UDP allocations).
 - `crates/netlink`: `no_std`, zero-copy netlink message/attribute encoding and decoding. Protocol-specific types belong in wrapper modules (e.g. `netfilter.rs` for ctnetlink/conntrack). The `socket` feature adds a minimal blocking `Netlink` socket wrapper (needs std + libc).
-- `crates/turnserver`: the binary. `src/main.rs` holds the `Server` state and its event handlers, `src/udp.rs` batched UDP sends (sendmmsg) and the socket error queue, `src/packet.rs` the IPv6/UDP/ICMPv6 packets read from and written to the TUN.
+- `crates/turnserver`: the binary. It doesn't use `netlink` any more. In `src/`:
+  - `main.rs`: startup, worker processes and the event loop. `args.rs`: the arguments.
+  - `server.rs`: the `Server` state and its event handlers.
+  - `table.rs`: per-fd client state (port, lifetime, channel budget). `channels.rs`: channel bindings. `nonce.rs`: nonces.
+  - `udp.rs`: batched, segmented UDP sends, the socket error queue, and establishing a client's socket.
+  - `tun.rs`: the TUN device and its segmented writes. `packet.rs`: the virtio_net_hdr and IPv6/UDP/ICMPv6 packets.
 
 ## Commands
 
@@ -18,13 +23,15 @@ cargo test -p netlink                    # pure encode/decode tests
 cargo test -p netlink --features socket  # adds the `route` tests, which talk to the real kernel over NETLINK_ROUTE
 cargo test -p netlink <test_name>        # single test, e.g. decode_multiple
 cargo fmt                                # .rustfmt.toml: hard_tabs = true
-./cycle.sh                               # build, then run turnserver under lldb with CAP_NET_ADMIN via sudo systemd-run, RUST_LOG=trace
+cargo test -p turnserver                 # unit tests, including UDP sockets on loopback (no privileges needed)
+scripts/test.sh                          # end-to-end tests of the real binary, in network namespaces (no privileges needed, 2-3 minutes)
+scripts/test.sh e2e routed               # only those: everything but `tick`, which waits for a 2 minute tick
+./cycle.sh --jobs 4 --prefix <routed /64>  # build, then run turnserver under lldb with CAP_NET_ADMIN via sudo systemd-run, RUST_LOG=trace
 ```
 
-Running the server needs `CAP_NET_ADMIN` (it creates a TUN device, loads nftables rules through `/usr/sbin/nft`, and writes `/proc/sys/net/ipv6/conf/all/forwarding`). The relay IPv6 network is a /96: `NET` if set, otherwise `<a:b:c:d of the machine's outbound IPv6 /64>:<pid as two 16-bit groups>::/96`. Logging uses `tracing` with `RUST_LOG`.
+Running the server needs `CAP_NET_ADMIN` (it creates TUN devices and writes `/proc/sys/net/ipv6/conf/all/forwarding`). Without sudo, it runs in a network namespace: `unshare -rn`. `--prefix` (/64 or shorter) must be routed to this machine for peers to reach it: the default `2001:db8::/64` only works locally. Logging uses `tracing` with `RUST_LOG`.
 
-Some netlink encode tests are `#[cfg(target_endian = "little")]`. The `stun` crate has no tests yet.
-
+Some netlink encode tests are `#[cfg(target_endian = "little")]`. 
 `.cargo/config.toml` sets `overflow-checks = true` in release builds, and a registry minimum publish age of 3 days for new dependency versions.
 
 ## Architecture
@@ -37,11 +44,21 @@ Both protocol crates use `zerocopy`-derived dynamically sized structs laid direc
 - netlink's `Protocol` trait maps a message type to its family header (`Raw`, `Single<H>`, or a custom impl such as `Netfilter`). `nlmsghdr::body()` decodes to `Body::{Msg, Ack, Done, Error, Unknown}`.
 - `stun/src/fixed.rs` is an experimental typed view of fixed-size attributes (`Fixed` enum keyed by the attribute type).
 
-### turnserver event loop
-- It is a single-threaded `mio` loop. Tokens are raw fds. The sockets are: UDP 0.0.0.0:8743 ("stateless", no NAT), UDP v4 and v6 on :3478, TCP listener on [::]:3478, the TUN device, and a NETLINK_NETFILTER socket. The UDP sockets are set up by quinn-udp's `UdpSocketState` (PKTINFO, ECN, GRO, PMTU probe mode, `IP_RECVERR`).
-- **Relay addressing:** the relayed IPv6 address is `NET | <sender IP>` for UDP and `NET | <tcp fd>` for TCP (`relayed_addr`, reversed by `Server::resolve`). Accepted TCP fds must fall in `fd_net_hosts`, which is part of 0.0.0.0/8; the fd number is the address. TCP stream fds are leaked into the poller (`into_raw_fd`) and closed manually through `OwnedFd::from_raw_fd`. Note the EBADF-check safety comments before you change the dispose logic.
-- **Frames:** every read is handled as a run of frames, each copied into `Server::work` (its response is built in place) and passed to `handle_frame`. UDP is received with quinn-udp's `recv` (recvmmsg) and split by GRO stride; TCP is peeked (`MSG_PEEK`), every complete STUN frame handled, then all of them consumed with one `recv(MSG_TRUNC)`.
-- **UDP sends** are queued per socket in an `Outbox` and sent with sendmmsg after each event, with a source address (responses go out from the address the request arrived on) and ECN codepoint per datagram.
-- **TUN:** Send indications become IPv6/UDP packets from the relayed address; UDP from peers becomes Data indications. ECN is copied both ways (RFC 8656 §14). ICMPv6 errors about relayed packets become Data indications with an ICMP attribute. Errors delivering Data indications to clients (error queue, or local EMSGSIZE) become ICMPv6 errors to the peer, quoting its packet as rebuilt from the Data indication. Channels are refused with a 438 without a NONCE, which keeps the server stateless.
-- **NAT + conntrack:** `rules.nft` (embedded with `include_bytes!`; `build.rs` reruns the build when it changes) creates `table inet turnserver`. It marks non-Allocate/Refresh/Send STUN traffic as notrack, uses ct marks to drop Refreshed/Recv (outgoing) and Send (incoming) until an Allocate succeeds, and SNATs incoming :3478 UDP into 198.18.0.0/16 (v4) or `::6666:198.19.0.0/112` (v6). On Allocate, the server sends a ctnetlink `CT_GET` on the reply tuple to recover the client's real (pre-SNAT) address for `XOR-MAPPED-ADDRESS`.
-- **Auth:** long-term credentials accept any username, with password `password` and realm `none`. The nonce is a placeholder.
+Messages can be read at any alignment (`Stun::id` is an `Unalign<Txid>`), so frames are parsed where they were received. A STUN message is only misaligned after ChannelData whose length isn't a multiple of 4 in the same GRO batch.
+
+### turnserver
+- **Processes:** `--jobs N` processes each run a single-threaded `mio` loop (tokens are raw fds). The first enables IPv6 forwarding and starts the others from its own binary and arguments plus `--is-worker`. Each has its own sockets, TUN (`turn0`, `turn1`, ...), relay network (`<prefix>:<pid as two 16-bit groups>::/96`) and nonce key. `SO_REUSEPORT` keeps each client with one process. Workers exit with the first process, which logs but doesn't restart workers that died.
+- **Sockets:** unconnected UDP on 0.0.0.0:8743, 0.0.0.0:3478 and [::]:3478, a TCP listener on [::]:3478, and one socket per client. UDP sockets are set up by quinn-udp (PKTINFO, ECN, GRO). `udp::configure` then switches from its PMTU probe mode to `IP_PMTUDISC_DO`, and turns its timestamps off, because they push the ECN of coalesced IPv6 datagrams out of its control message buffer.
+- **UDP allocations:** an authenticated Allocate on :3478 creates a UDP socket connected to the client, which the kernel prefers over the unconnected sockets of every process. Between its bind and its connect it gets *every* client's datagrams, so `udp::establish` discards what arrived by then. Linux 6.13 or later is recommended: older kernels search a port's connected sockets linearly. Duplicate sockets for one client are left to expire.
+- **Relayed addresses:** `NET | <fd>` (within 0.0.0.0/8) for clients with a socket, with the client's source port. Any other IPv4 address is a client of :8743.
+- **Table:** indexed by raw fd, each entry holds the client's port and flags (is UDP, refresh count, channels left). The port is a checksum: it tells whether a relayed address still belongs to the client that has this fd. Port 0 means that the fd isn't a client's. TCP streams get an entry when accepted, so they can relay without allocating (or authenticating).
+- **Lifetimes:** every 120 s the refresh counts go up, clients that exceed 5 are closed, and UDP clients are sent a Binding indication. A port unreachable error (ECONNREFUSED from the next send or receive) closes a UDP client. Host unreachable isn't reported, so those clients expire. The lifetime is always 600 s.
+- **Closing:** `Server::close` clears the entry immediately, but the fd is closed by `finish_closing` after the current batch of events, so that a reused fd can't get a stale event.
+- **:8743 is stateless** (no lifetimes or channels), and **an open reflector**: any IPv6 host can have it send to any IPv4 address, including private ones, through `NET | <address>`. Firewall it if that matters.
+- **Buffers:** frames are handled in the receive buffers. Relayed data is sent from there with iovecs (`Outbox` for sockets, `Run` for the TUN, together `Pending`), so `Pending` must be flushed before the next receive, which its lifetime enforces. Responses are built in a separate buffer of `MAX_RESPONSE` bytes, so nothing of variable length may go into them. TCP is peeked (`MSG_PEEK`), every complete frame handled, then all of them consumed with one `recv(MSG_TRUNC)`.
+- **Segmentation offload:** consecutive datagrams of equal size (the last may be shorter) with the same route share one send (`UDP_SEGMENT`) or TUN write (virtio_net_hdr `GSO_UDP_L4`). Only relayed data does. If the kernel refuses a segmented send, its datagrams are retried one by one. Traffic that is forwarded from a NIC only arrives coalesced if the NIC's `rx-udp-gro-forwarding` is on (`ethtool -K`), which we leave to the operator.
+- **TUN:** Send indications and ChannelData become IPv6/UDP packets from the relayed address; UDP from peers becomes ChannelData if the peer has a channel, or else Data indications. ECN is copied both ways (RFC 8656 §14). ICMPv6 errors about relayed packets become Data indications with an ICMP attribute. Errors delivering to clients become ICMPv6 errors to the peer, quoting its packet as rebuilt from what we sent.
+- **Unallocated relayed addresses** (an unused fd, or the wrong port) are answered with an ICMPv6 port unreachable: the same one, so that scans don't learn which fds are in use. Not an address unreachable, because fds are soon reused. Delivering to a broken TCP stream is refused in the same way, and closes it.
+- **Delivery errors:** we never fragment. The kernel keeps the path MTU per destination and refuses datagrams that exceed it (EMSGSIZE) while they're still in our buffer to quote; `IP_MTU` gives the MTU on clients' sockets. Only :8743 uses the error queue (`IP_RECVERR`): it isn't connected, so that's where the MTU is (in local entries, with port 0), and ICMP errors there may quote enough to tell the peer. A pending ICMP error fails the next send whatever its size, EMSGSIZE included, so failed sends are tried once more.
+- **Channels:** up to 4 per client, bound until the client closes. Only 0x4000 to 0x40FF are supported, so a channel is a `u8` (the second byte). Beyond either limit (and always on :8743) they are refused with a 438 without a NONCE, which makes Chrome keep using Send/Data indications: the proper error would make it prune the connection, and a NONCE would make it retry forever.
+- **Auth:** long-term credentials accept any username, with password `password` and realm `none`. Nonces are an expiry time and a truncated HMAC over that and the client's address: 60 s for clients without a socket, 1 h for the others.
