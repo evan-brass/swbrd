@@ -1,0 +1,10 @@
+[Unit]
+Description=switchboard traffic statistics every minute
+Documentation=https://github.com/evan-brass/swbrd
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

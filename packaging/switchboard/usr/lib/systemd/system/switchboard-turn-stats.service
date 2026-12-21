@@ -1,0 +1,16 @@
+[Unit]
+Description=switchboard traffic statistics: nft counters into the RRD, and its graphs
+Documentation=https://github.com/evan-brass/swbrd
+
+[Service]
+Type=oneshot
+# Root, because nft needs CAP_NET_ADMIN to read the counters
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+# The RRD, /var/lib/switchboard/turn_stats.rrd (created on the first run)
+StateDirectory=switchboard
+# The graphs that /var/www/index.html shows
+ReadWritePaths=-/var/www/img
+ExecStart=/usr/libexec/switchboard/turn-stats

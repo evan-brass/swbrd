@@ -1,19 +1,13 @@
 #!/usr/bin/env python3
 """Read the inet turn_stats nft counters into the RRD, then redraw the graphs.
 
-Run every minute from cron as root (nft needs it), e.g. /etc/cron.d/turn-stats:
-    * * * * * root /opt/turn-stats.py
+Run every minute as root (nft needs it) by switchboard-turn-stats.timer.
 
-Fresh RRD (DS names are <key>_<bytes|packets>; order doesn't matter, updates use --template).
-The ICMP keys only get _packets: their bytes are mostly the quoted packet, which tells us nothing.
-DERIVE with a minimum of 0 rather than COUNTER, so the reset when the nft table is reloaded drops
-one sample instead of reading as a 2^64 wrap:
-    rrdtool create /var/turn_stats.rrd --step 1m \\
-        $(for p in stun wireguard zrtp dtls dtls13 quic rtp rtcp unknown; do
-            echo DS:${p}_bytes:DERIVE:600:0:1250000000 DS:${p}_packets:DERIVE:600:0:10000000; done) \\
-        $(for p in unreach ptb echo other; do echo DS:${p}_packets:DERIVE:600:0:10000000; done) \\
-        RRA:AVERAGE:0.5:1m:2d RRA:AVERAGE:0.5:5m:7d RRA:AVERAGE:0.5:1h:2M
-Adding a DS to an existing one: rrdtool tune /var/turn_stats.rrd DS:... (same syntax as above).
+The RRD is created if it is missing (see create()). DS names are <key>_<bytes|packets>; order
+doesn't matter, updates use --template. The ICMP keys only get _packets: their bytes are mostly
+the quoted packet, which tells us nothing. DERIVE with a minimum of 0 rather than COUNTER, so the
+reset when the nft table is reloaded drops one sample instead of reading as a 2^64 wrap.
+Adding a DS to an existing RRD: rrdtool tune /var/lib/switchboard/turn_stats.rrd DS:... (as in create()).
 DS names are limited to 19 characters, which is why the ICMP keys drop their icmp_ prefix.
 """
 
@@ -23,7 +17,7 @@ import os
 import subprocess
 import sys
 
-RRD = "/var/turn_stats.rrd"
+RRD = "/var/lib/switchboard/turn_stats.rrd"
 IMG_DIR = "/var/www/img"
 
 # (proto, legend, colour) -- nft counter is proto_<proto>; stacked in this order.
@@ -82,17 +76,34 @@ def run(*args):
         ) from None
 
 
+def sources():
+    """(key, nft counter, fields) for every DS"""
+    out = [(p, "proto_" + p, ("bytes", "packets")) for p, _, _ in PROTOS]
+    return out + [(t, "icmp_" + t, ("packets",)) for t, _, _ in ICMP_TYPES]
+
+
+def create():
+    limits = {"bytes": 1250000000, "packets": 10000000}  # 10 Gbit/s
+    ds = [
+        f"DS:{key}_{field}:DERIVE:600:0:{limits[field]}"
+        for key, _, fields in sources()
+        for field in fields
+    ]
+    rras = ["RRA:AVERAGE:0.5:1m:2d", "RRA:AVERAGE:0.5:5m:7d", "RRA:AVERAGE:0.5:1h:2M"]
+    run("rrdtool", "create", RRD, "--no-overwrite", "--step", "1m", *ds, *rras)
+
+
 def collect():
+    if not os.path.exists(RRD):
+        create()
     data = json.loads(
         run("nft", "-j", "list", "counters", "table", "inet", "turn_stats")
     )
     counters = {
         o["counter"]["name"]: o["counter"] for o in data["nftables"] if "counter" in o
     }
-    sources = [(p, "proto_" + p, ("bytes", "packets")) for p, _, _ in PROTOS]
-    sources += [(t, "icmp_" + t, ("packets",)) for t, _, _ in ICMP_TYPES]
     names, values = [], []
-    for key, counter, fields in sources:
+    for key, counter, fields in sources():
         c = counters.get(counter)
         for field in fields:
             names.append(f"{key}_{field}")

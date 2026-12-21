@@ -1,6 +1,6 @@
 #!/bin/sh
 set -e
-UNITS="switchboard-turnserver.service switchboard-httpd.service switchboard-tlsd.service"
+UNITS="switchboard-turnserver.service switchboard-httpd.service switchboard-tlsd.service switchboard-turn-stats.timer"
 
 case "$1" in
 configure)
@@ -8,6 +8,19 @@ configure)
 	systemd-tmpfiles --create switchboard.conf
 	# tlsd can't load it by using it: it doesn't have CAP_NET_ADMIN. modules-load.d loads it at boot.
 	modprobe tls || echo "switchboard: couldn't load the tls module; tlsd will fail its handshakes" >&2
+
+	# turn-stats was installed by hand before: the RRD moves, the cron job and script go
+	if [ -f /var/turn_stats.rrd ] && [ ! -e /var/lib/switchboard/turn_stats.rrd ]; then
+		mkdir -p /var/lib/switchboard
+		mv /var/turn_stats.rrd /var/lib/switchboard/turn_stats.rrd
+	fi
+	rm -f /etc/cron.d/turn-stats /opt/turn-stats.py /opt/turn-stats.py.pre-icmp
+
+	# Replaces only table inet turn_stats. /etc/nftables.conf (the admin's) loads it at boot.
+	nft -f /etc/nftables.d/40-turn-stats.nft || echo "switchboard: couldn't load the turn-stats counters" >&2
+	grep -qs '/etc/nftables.d' /etc/nftables.conf ||
+		echo "switchboard: /etc/nftables.conf doesn't include /etc/nftables.d/*.nft: the turn-stats counters won't survive a reboot" >&2
+
 	if [ -d /run/systemd/system ]; then
 		systemctl daemon-reload
 		systemctl enable $UNITS

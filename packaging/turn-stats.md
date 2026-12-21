@@ -1,8 +1,11 @@
 # turn-stats: ICMP counting and why it has no direction split
 
-Notes for `40-turn-stats.nft` (live at `/etc/nftables.d/40-turn-stats.nft`), the collector
-`scripts/turn-stats.py` (live at `/opt/turn-stats.py`, cron every minute) and `/var/turn_stats.rrd`.
-These are deployed by hand, not by any package.
+Notes for the traffic statistics in the switchboard package: the counters
+`switchboard/etc/nftables.d/40-turn-stats.nft` (a conffile at `/etc/nftables.d/40-turn-stats.nft`),
+the collector `switchboard/usr/libexec/switchboard/turn-stats` (run every minute by
+`switchboard-turn-stats.timer`), and the RRD it creates, `/var/lib/switchboard/turn_stats.rrd`. The
+postinst loads the counters, and `/etc/nftables.conf` (the admin's: it belongs to the nftables
+package) loads them at boot by including `/etc/nftables.d/*.nft`.
 
 ## What is counted
 
@@ -78,12 +81,11 @@ allocs / to alloc) that was removed earlier.
 
 ## Operational notes
 
-- The `.nft` file is a plain `table` block, not declare-delete-define. Loading it with a bare
-  `nft -f` on a live box appends duplicate rules. Apply it in one transaction instead:
-  `table inet turn_stats {}` / `delete table inet turn_stats` / `include "<file>"`. That resets
-  the counters, and since the DS are DERIVE with min 0 the reset only drops one sample.
+- The `.nft` file is declare-delete-define, so `nft -f` on it replaces the table. The postinst
+  does that on every install and upgrade. It resets the counters, and since the DS are DERIVE
+  with min 0 the reset only drops one sample.
 - `icmp` is an nft keyword and cannot be used as a chain name (hence `count_icmp`).
-- Add or remove DS with `rrdtool tune /var/turn_stats.rrd DS:<name>:DERIVE:600:0:<max>` /
+- Add or remove DS with `rrdtool tune /var/lib/switchboard/turn_stats.rrd DS:<name>:DERIVE:600:0:<max>` /
   `DEL:<name>`. Back up the RRD first. An over-long name fails with a misleading
   "Duplicate DS name:".
 - End-to-end test: send UDP from outside to an unallocated relay address in a worker's

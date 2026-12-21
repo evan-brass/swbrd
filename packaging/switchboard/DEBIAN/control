@@ -5,8 +5,8 @@ Maintainer: Evan Brass <brassevan@gmail.com>
 Section: net
 Priority: optional
 Installed-Size: @INSTALLED_SIZE@
-Depends: systemd, libc6 (>= 2.39), libgcc-s1
-Conflicts: swbrd-turnserver, swbrd-ice-dissolve, swbrd-dtls-proxy
+Depends: systemd, libc6 (>= 2.39), libgcc-s1, nftables, rrdtool, python3
+Conflicts: swbrd-turnserver, swbrd-dtls-proxy, swbrd-turn-stats
 Suggests: certbot
 Homepage: https://github.com/evan-brass/swbrd
 Description: TURN server, TLS daemon and static HTTP server

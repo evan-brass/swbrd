@@ -1,3 +1,10 @@
+#!/usr/sbin/nft -f
+# switchboard's traffic statistics, read every minute by /usr/libexec/switchboard/turn-stats.
+# Declare-delete-define: `nft -f` on this file replaces exactly table inet turn_stats (resetting
+# its counters) and leaves every other table alone. Notes: packaging/turn-stats.md in the repo.
+
+table inet turn_stats {}
+delete table inet turn_stats
 table inet turn_stats {
         counter proto_stun { }
         counter proto_wireguard { }

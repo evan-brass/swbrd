@@ -1,2 +1,3 @@
 /etc/default/switchboard
 /etc/letsencrypt/renewal-hooks/deploy/50-switchboard
+/etc/nftables.d/40-turn-stats.nft

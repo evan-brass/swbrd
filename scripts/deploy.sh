@@ -14,7 +14,7 @@ TARGET=x86_64-unknown-linux-gnu
 ARCH=amd64
 POOL=/var/cache/switchboard-debs  # on the VPS: the installed .debs, for rollback
 KEEP=5
-UNITS='switchboard-turnserver switchboard-httpd switchboard-tlsd'
+UNITS='switchboard-turnserver switchboard-httpd switchboard-tlsd switchboard-turn-stats.timer'
 
 cd "$(dirname "$0")/.."
 
@@ -44,7 +44,7 @@ build() {
 # Installs the pool's .deb named $1 on the VPS, and checks that the units run
 install_remote() {
 	ssh "$VPS" "set -e
-		apt-get install -y --allow-downgrades $POOL/$1 >/dev/null
+		DEBIAN_FRONTEND=noninteractive apt-get install -qq -y --allow-downgrades $POOL/$1 >/dev/null
 		sleep 2
 		systemctl is-active $UNITS"
 }
@@ -77,8 +77,8 @@ rollback)
 	echo "Rolled back to $previous"
 	;;
 site)
-	# Not .well-known: certbot's challenges go there
-	rsync -rlt --delete --chmod=D0755,F0644 --exclude=/.well-known var/www/ "$VPS:/var/www/"
+	# Not .well-known: certbot's challenges go there. Not img: turn-stats draws its graphs there.
+	rsync -rlt --delete --chmod=D0755,F0644 --exclude=/.well-known --exclude=/img var/www/ "$VPS:/var/www/"
 	;;
 *)
 	sed -n '2,9p' "$0" >&2

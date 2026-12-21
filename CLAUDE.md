@@ -89,9 +89,12 @@ Messages can be read at any alignment (`Stun::id` is an `Unalign<Txid>`), so fra
 - **Channels:** up to 4 per client, bound until the client closes. Only 0x4000 to 0x40FF are supported, so a channel is a `u8` (the second byte). Beyond either limit (and always on :8743) they are refused with a 438 without a NONCE, which makes Chrome keep using Send/Data indications: the proper error would make it prune the connection, and a NONCE would make it retry forever.
 - **Auth:** long-term credentials accept any username, with password `password` and realm `none`. Nonces are an expiry time and a truncated HMAC over that and the client's address: 60 s for clients without a socket, 1 h for the others.
 
+### Traffic statistics (turn-stats)
+Part of the package. `packaging/switchboard/etc/nftables.d/40-turn-stats.nft` counts, in the `forward` hook, what crosses the TUNs (`turn*`): the peer side of relayed traffic for every client transport (UDP, TCP, TLS, :8743), not client-side traffic. UDP is counted by protocol (from the payload's first bytes), ICMP by type. `switchboard-turn-stats.timer` runs `usr/libexec/switchboard/turn-stats` every minute, which reads the counters into `/var/lib/switchboard/turn_stats.rrd` and draws the graphs into `/var/www/img`. Notes: `packaging/turn-stats.md`.
+
 ## Outside the workspace
 
 These come from before the rewrite (the old daemons are in the history before "Clear the old daemons and packaging"), and may still assume the old servers:
 - `src/*.js`: the browser WebRTC client library. `scripts/gather-report.js` and `reports/` build usage reports.
 - `var/www/`: the public site, which `httpd` serves from `/var/www`.
-- `etc/`: the VPS's host configuration (networkd, nftables, cron). `etc/nftables.d/40-turn-stats.nft` with `scripts/turn-stats.py` and `scripts/blank-rrd.py` keep traffic statistics: what crosses the TUNs (`turn*`) in the `forward` hook, i.e. the peer side of relayed traffic for every client transport (UDP, TCP, TLS, :8743), not client-side traffic.
+- `etc/`: the VPS's host configuration (networkd, nftables). `scripts/blank-rrd.py` blanks a window of the statistics' RRD.
