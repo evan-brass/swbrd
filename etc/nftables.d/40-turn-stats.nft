@@ -9,10 +9,29 @@ table inet turn_stats {
         counter proto_rtcp { }
         counter proto_unknown { }
 
+        # ICMP crossing the turnserver interface in either direction, counted
+        # once.  Direction is deliberately not split -- see 40-turn-stats.md.
+        # Time Exceeded and any ICMPv4 (the relay is IPv6-only) land in other.
+        counter icmp_unreach { }
+        counter icmp_ptb { }
+        counter icmp_echo { }
+        counter icmp_other { }
+
+        chain count_icmp {
+                counter name icmpv6 type map {
+                        destination-unreachable : "icmp_unreach",
+                        packet-too-big : "icmp_ptb",
+                        echo-request : "icmp_echo",
+                        echo-reply : "icmp_echo"
+                } return
+                counter name "icmp_other"
+        }
+
         chain forward {
                 type filter hook forward priority 15; policy accept;
-                meta l4proto != udp return
                 iifname != "turnserver" oifname != "turnserver" return
+                meta l4proto { icmp, ipv6-icmp } goto count_icmp
+                meta l4proto != udp return
 
                 # Exact two-byte prefixes
                 counter name @th,64,16 map {

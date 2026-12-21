@@ -4,3 +4,4 @@ target
 opt
 reports
 *.pcap*
+__pycache__
