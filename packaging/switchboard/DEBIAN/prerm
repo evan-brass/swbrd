@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+UNITS="switchboard-tlsd.service switchboard-httpd.service switchboard-turnserver.service"
+
+case "$1" in
+remove)
+	if [ -d /run/systemd/system ]; then
+		systemctl disable --now $UNITS || true
+	fi
+	;;
+esac
+exit 0

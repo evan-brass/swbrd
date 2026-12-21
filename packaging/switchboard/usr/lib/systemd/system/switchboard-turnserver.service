@@ -1,0 +1,24 @@
+[Unit]
+Description=switchboard TURN server
+Documentation=https://github.com/evan-brass/swbrd
+Wants=network-online.target
+After=network-online.target systemd-tmpfiles-setup.service
+
+[Service]
+# Type=exec: `systemctl start` fails on a binary that can't start, which deploy.sh checks
+Type=exec
+User=swbrd
+# Creating the TUN devices, and enabling IPv6 forwarding
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+# One fd per client
+LimitNOFILE=1048576
+EnvironmentFile=/etc/default/switchboard
+ExecStart=/usr/libexec/switchboard/turnserver $TURNSERVER_ARGS
+
+[Install]
+WantedBy=multi-user.target

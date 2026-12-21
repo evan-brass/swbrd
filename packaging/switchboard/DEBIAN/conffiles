@@ -1,0 +1,2 @@
+/etc/default/switchboard
+/etc/letsencrypt/renewal-hooks/deploy/50-switchboard

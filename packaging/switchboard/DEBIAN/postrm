@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+remove|purge)
+	[ -d /run/systemd/system ] && systemctl daemon-reload || true
+	;;
+esac
+case "$1" in
+purge)
+	rm -rf /run/switchboard
+	;;
+esac
+exit 0

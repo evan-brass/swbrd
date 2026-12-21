@@ -1,0 +1,28 @@
+[Unit]
+Description=switchboard TLS daemon
+Documentation=https://github.com/evan-brass/swbrd
+Wants=network-online.target switchboard-turnserver.service switchboard-httpd.service
+# The applications first: a socket for an application that isn't listening yet is dropped
+After=network-online.target systemd-modules-load.service systemd-tmpfiles-setup.service switchboard-turnserver.service switchboard-httpd.service
+
+[Service]
+Type=exec
+User=swbrd
+# Ports 443 and 5349 (and the tls module, loaded by modules-load.d: we can't load it ourselves)
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+Restart=on-failure
+LimitNOFILE=65536
+# Only root can read these: systemd copies them for us into $CREDENTIALS_DIRECTORY, where tlsd looks by default
+LoadCredential=fullchain.pem:/etc/letsencrypt/live/turn.evan-brass.net/fullchain.pem
+LoadCredential=privkey.pem:/etc/letsencrypt/live/turn.evan-brass.net/privkey.pem
+EnvironmentFile=/etc/default/switchboard
+ExecStart=/usr/libexec/switchboard/tlsd $TLSD_ARGS
+
+[Install]
+WantedBy=multi-user.target

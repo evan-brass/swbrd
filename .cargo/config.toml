@@ -3,3 +3,7 @@ global-min-publish-age = "3 days"
 
 [profile.release]
 overflow-checks = true
+
+# Cross builds for the VPS (scripts/deploy.sh): apt install crossbuild-essential-amd64
+[target.x86_64-unknown-linux-gnu]
+linker = "x86_64-linux-gnu-gcc"
