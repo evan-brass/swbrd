@@ -23,17 +23,30 @@ pub const CHANNELS: u16 = 4;
 const MAX_FDS: u64 = 1 << 20;
 
 // The layout of `Entry::flags`
-const UDP: u16 = 1;
-const COUNT_SHIFT: u32 = 1;
+const KIND_MASK: u16 = 0b11;
+const COUNT_SHIFT: u32 = 2;
 const COUNT_MASK: u16 = 0b1111 << COUNT_SHIFT;
-const CHANNELS_SHIFT: u32 = 5;
+const CHANNELS_SHIFT: u32 = 6;
 const CHANNELS_MASK: u16 = 0b111 << CHANNELS_SHIFT;
 const _: () = assert!(MAX_COUNT < 0b1111 && CHANNELS <= 0b111);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
 pub enum Kind {
 	Tcp,
 	Udp,
+	/// A TCP stream that the kernel encrypts (kTLS). The same to us, except that it ignores MSG_TRUNC.
+	Tls,
+}
+impl Kind {
+	fn from_flags(flags: u16) -> Self {
+		match flags & KIND_MASK {
+			0 => Self::Tcp,
+			1 => Self::Udp,
+			2 => Self::Tls,
+			_ => unreachable!("only `Table::open` sets the kind"),
+		}
+	}
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -74,10 +87,9 @@ impl Table {
 		let Some(entry) = self.0.get_mut(fd as usize).filter(|_| port != 0) else {
 			return false;
 		};
-		let udp = if kind == Kind::Udp { UDP } else { 0 };
 		*entry = Entry {
 			port,
-			flags: udp | CHANNELS << CHANNELS_SHIFT,
+			flags: kind as u16 | CHANNELS << CHANNELS_SHIFT,
 		};
 		true
 	}
@@ -90,12 +102,7 @@ impl Table {
 	/// The client with this fd: its kind and source port
 	pub fn get(&self, fd: RawFd) -> Option<(Kind, u16)> {
 		let entry = self.0.get(fd as usize).filter(|e| e.port != 0)?;
-		let kind = if entry.flags & UDP != 0 {
-			Kind::Udp
-		} else {
-			Kind::Tcp
-		};
-		Some((kind, entry.port))
+		Some((Kind::from_flags(entry.flags), entry.port))
 	}
 
 	/// Restart a client's lifetime
@@ -128,7 +135,7 @@ impl Table {
 				continue;
 			}
 			entry.flags += 1 << COUNT_SHIFT;
-			if entry.flags & UDP != 0 {
+			if Kind::from_flags(entry.flags) == Kind::Udp {
 				due.udp.push(fd as RawFd);
 			}
 		}
@@ -165,11 +172,16 @@ mod tests {
 		assert_eq!(LIFETIME, 600);
 		let mut t = Table::with_len(10);
 		t.open(3, Kind::Udp, 1);
-		t.open(4, Kind::Tcp, 2);
+		t.open(4, Kind::Tls, 2);
 		for _ in 0..5 {
 			let due = t.tick();
 			assert_eq!((due.expired, due.udp), (vec![], vec![3]));
 		}
+		assert_eq!(
+			t.get(4),
+			Some((Kind::Tls, 2)),
+			"the count leaves the kind alone"
+		);
 		t.refresh(4);
 		let due = t.tick();
 		assert_eq!((due.expired, due.udp), (vec![3], vec![]));

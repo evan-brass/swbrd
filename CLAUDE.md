@@ -4,14 +4,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-A Linux-only TURN server (STUN/TURN over UDP and TCP on port 3478) written as a Cargo workspace (edition 2024, resolver 3) with three crates:
+A Linux-only TURN server (STUN/TURN over UDP and TCP on port 3478) written as a Cargo workspace (edition 2024, resolver 3) with four crates:
 
 - `crates/stun`: `no_std`, zero-copy STUN/TURN message encoding and decoding (only the TURN extensions needed for UDP allocations).
 - `crates/netlink`: `no_std`, zero-copy netlink message/attribute encoding and decoding. Protocol-specific types belong in wrapper modules (e.g. `netfilter.rs` for ctnetlink/conntrack). The `socket` feature adds a minimal blocking `Netlink` socket wrapper (needs std + libc).
-- `crates/turnserver`: the binary. It doesn't use `netlink` any more. In `src/`:
+- `crates/tlsd`: the TLS daemon. It does handshakes on :443 and :5349, has the kernel take over the encryption (kTLS), and passes each socket to an application. In `src/`:
+  - `main.rs`: startup, the event loop, and accepting. `args.rs`: the arguments.
+  - `handshake.rs`: rustls's unbuffered API on peeked data. `ktls.rs`: giving the keys to the kernel. `route.rs`: choosing the application and sending it the socket.
+- `crates/turnserver`: the TURN server. It doesn't use `netlink` any more. In `src/`:
   - `main.rs`: startup, worker processes and the event loop. `args.rs`: the arguments.
   - `server.rs`: the `Server` state and its event handlers.
   - `table.rs`: per-fd client state (port, lifetime, channel budget). `channels.rs`: channel bindings. `nonce.rs`: nonces.
+  - `handoff.rs`: receiving TLS clients from `tlsd`.
   - `udp.rs`: batched, segmented UDP sends, the socket error queue, and establishing a client's socket.
   - `tun.rs`: the TUN device and its segmented writes. `packet.rs`: the virtio_net_hdr and IPv6/UDP/ICMPv6 packets.
 
@@ -25,9 +29,12 @@ cargo test -p netlink <test_name>        # single test, e.g. decode_multiple
 cargo fmt                                # .rustfmt.toml: hard_tabs = true
 cargo test -p turnserver                 # unit tests, including UDP sockets on loopback (no privileges needed)
 scripts/test.sh                          # end-to-end tests of the real binary, in network namespaces (no privileges needed, 2-3 minutes)
-scripts/test.sh e2e routed               # only those: everything but `tick`, which waits for a 2 minute tick
+scripts/test.sh e2e routed tls           # only those: everything but `tick`, which waits for a 2 minute tick. `tls` needs `sudo modprobe tls` first
 ./cycle.sh --jobs 4 --prefix <routed /64>  # build, then run turnserver under lldb with CAP_NET_ADMIN via sudo systemd-run, RUST_LOG=trace
+./cycle-tls.sh                           # build, then run tlsd on :8443 and :5349 with the certificate of local.evan-brass.net
 ```
+
+Both programs need `/run/switchboard` to exist: the scripts have systemd create it (`RuntimeDirectory`, preserved because they share it).
 
 Running the server needs `CAP_NET_ADMIN` (it creates TUN devices and writes `/proc/sys/net/ipv6/conf/all/forwarding`). Without sudo, it runs in a network namespace: `unshare -rn`. `--prefix` (/64 or shorter) must be routed to this machine for peers to reach it: the default `2001:db8::/64` only works locally. Logging uses `tracing` with `RUST_LOG`.
 
@@ -46,16 +53,26 @@ Both protocol crates use `zerocopy`-derived dynamically sized structs laid direc
 
 Messages can be read at any alignment (`Stun::id` is an `Unalign<Txid>`), so frames are parsed where they were received. A STUN message is only misaligned after ChannelData whose length isn't a multiple of 4 in the same GRO batch.
 
+### tlsd
+- **One process, one `mio` loop.** The listeners' tokens are `usize::MAX` and `usize::MAX - 1`, and a connection's is its index in the slab. New connections are accepted after the other events of a batch, so a reused index can't get a stale event.
+- **No receive buffers per connection:** records are peeked into a shared buffer, and consumed (`recv(NULL, MSG_TRUNC)`) once rustls discards them. rustls is given one record at a time, because it would also decrypt application data behind the client's Finished: that has to stay in the socket for the kernel. Consequence: a ClientHello in 3 or more records that arrive separately fails.
+- **Alerts:** after an error, only call rustls again until the alert is encoded (`is_alert`). Any further and it may panic, which a client could trigger.
+- **Only TLS 1.3**: for 1.2 the kernel would reuse a nonce that rustls has used. Needs the kernel's `tls` module, which only processes with `CAP_NET_ADMIN` load by using it.
+- **Choosing the application:** by port (only :443 serves HTTP), then ALPN, then the first 4 bytes, which are peeked through kTLS and so stay there for the application.
+- **Handoff:** the socket goes to `/run/switchboard/{app-http1,app-http2,app-turn}` in an empty datagram with `SCM_RIGHTS`, and is dropped if nobody listens there. It is deregistered first, because epoll registrations belong to the open file and not to our fd. It is non-blocking and has `TCP_NODELAY`. We keep nothing: alerts and KeyUpdates are read errors (EIO) for the application.
+- **Timeouts:** every 10 s, connections on which nothing arrived for 10 s are closed, going by `TCP_INFO`.
+
 ### turnserver
+- **TLS clients** come from `tlsd` through `/run/switchboard/app-turn`. Unix sockets have no `SO_REUSEPORT`, so the first process binds it (replacing what was there) and the workers inherit it as their stdin: whichever wakes first takes the waiting sockets. They are `Kind::Tls`: streams like TCP, except that the kernel ignores `MSG_TRUNC` for kTLS, so frames are consumed by reading them over the ones just handled.
 - **Processes:** `--jobs N` processes each run a single-threaded `mio` loop (tokens are raw fds). The first enables IPv6 forwarding and starts the others from its own binary and arguments plus `--is-worker`. Each has its own sockets, TUN (`turn0`, `turn1`, ...), relay network (`<prefix>:<pid as two 16-bit groups>::/96`) and nonce key. `SO_REUSEPORT` keeps each client with one process. Workers exit with the first process, which logs but doesn't restart workers that died.
 - **Sockets:** unconnected UDP on 0.0.0.0:8743, 0.0.0.0:3478 and [::]:3478, a TCP listener on [::]:3478, and one socket per client. UDP sockets are set up by quinn-udp (PKTINFO, ECN, GRO). `udp::configure` then switches from its PMTU probe mode to `IP_PMTUDISC_DO`, and turns its timestamps off, because they push the ECN of coalesced IPv6 datagrams out of its control message buffer.
 - **UDP allocations:** an authenticated Allocate on :3478 creates a UDP socket connected to the client, which the kernel prefers over the unconnected sockets of every process. Between its bind and its connect it gets *every* client's datagrams, so `udp::establish` discards what arrived by then. Linux 6.13 or later is recommended: older kernels search a port's connected sockets linearly. Duplicate sockets for one client are left to expire.
 - **Relayed addresses:** `NET | <fd>` (within 0.0.0.0/8) for clients with a socket, with the client's source port. Any other IPv4 address is a client of :8743.
-- **Table:** indexed by raw fd, each entry holds the client's port and flags (is UDP, refresh count, channels left). The port is a checksum: it tells whether a relayed address still belongs to the client that has this fd. Port 0 means that the fd isn't a client's. TCP streams get an entry when accepted, so they can relay without allocating (or authenticating).
+- **Table:** indexed by raw fd, each entry holds the client's port and flags (kind, refresh count, channels left). The port is a checksum: it tells whether a relayed address still belongs to the client that has this fd. Port 0 means that the fd isn't a client's. TCP streams get an entry when accepted, so they can relay without allocating (or authenticating).
 - **Lifetimes:** every 120 s the refresh counts go up, clients that exceed 5 are closed, and UDP clients are sent a Binding indication. A port unreachable error (ECONNREFUSED from the next send or receive) closes a UDP client. Host unreachable isn't reported, so those clients expire. The lifetime is always 600 s.
 - **Closing:** `Server::close` clears the entry immediately, but the fd is closed by `finish_closing` after the current batch of events, so that a reused fd can't get a stale event.
 - **:8743 is stateless** (no lifetimes or channels), and **an open reflector**: any IPv6 host can have it send to any IPv4 address, including private ones, through `NET | <address>`. Firewall it if that matters.
-- **Buffers:** frames are handled in the receive buffers. Relayed data is sent from there with iovecs (`Outbox` for sockets, `Run` for the TUN, together `Pending`), so `Pending` must be flushed before the next receive, which its lifetime enforces. Responses are built in a separate buffer of `MAX_RESPONSE` bytes, so nothing of variable length may go into them. TCP is peeked (`MSG_PEEK`), every complete frame handled, then all of them consumed with one `recv(MSG_TRUNC)`.
+- **Buffers:** frames are handled in the receive buffers. Relayed data is sent from there with iovecs (`Outbox` for sockets, `Run` for the TUN, together `Pending`), so `Pending` must be flushed before the next receive, which its lifetime enforces. Responses are built in a separate buffer of `MAX_RESPONSE` bytes, so nothing of variable length may go into them. TCP is peeked (`MSG_PEEK`), every complete frame handled, then all of them consumed at once (`recv(MSG_TRUNC)`, or for TLS a read).
 - **Segmentation offload:** consecutive datagrams of equal size (the last may be shorter) with the same route share one send (`UDP_SEGMENT`) or TUN write (virtio_net_hdr `GSO_UDP_L4`). Only relayed data does. If the kernel refuses a segmented send, its datagrams are retried one by one. Traffic that is forwarded from a NIC only arrives coalesced if the NIC's `rx-udp-gro-forwarding` is on (`ethtool -K`), which we leave to the operator.
 - **TUN:** Send indications and ChannelData become IPv6/UDP packets from the relayed address; UDP from peers becomes ChannelData if the peer has a channel, or else Data indications. ECN is copied both ways (RFC 8656 §14). ICMPv6 errors about relayed packets become Data indications with an ICMP attribute. Errors delivering to clients become ICMPv6 errors to the peer, quoting its packet as rebuilt from what we sent.
 - **Unallocated relayed addresses** (an unused fd, or the wrong port) are answered with an ICMPv6 port unreachable: the same one, so that scans don't learn which fds are in use. Not an address unreachable, because fds are soon reused. Delivering to a broken TCP stream is refused in the same way, and closes it.

@@ -110,11 +110,14 @@ CLOSED = "closed"
 
 
 class Client:
-    def __init__(self, ip, port=3478, tcp=False):
-        self.tcp = tcp
+    def __init__(self, ip, port=3478, tcp=False, tls=None):
+        """`tls` is an SSLContext, for TLS over TCP"""
+        tcp = self.tcp = tcp or tls is not None
         family = socket.AF_INET6 if ":" in ip else socket.AF_INET
         self.socket = socket.socket(family, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM)
         self.socket.connect((ip, port))
+        if tls:
+            self.socket = tls.wrap_socket(self.socket)
         self.buffer = b""
         self.nonce = self.relay = self.mapped = None
         self.challenges = []
@@ -263,6 +266,12 @@ class Server:
     def __init__(self, jobs=1):
         self.jobs = jobs
         sh(f"ip link set lo up; ip -6 addr add {PEER}/128 dev lo nodad")
+        # Our own, where tlsd and the applications meet
+        sh("mount -t tmpfs tmpfs /run; mkdir /run/switchboard")
+        self.start()
+
+    def start(self):
+        jobs = self.jobs
         command = [sys.argv[1], "--jobs", str(jobs), "--prefix", "2001:db8:7:8::/64"]
         with open(sys.argv[2], "w") as log:
             env = {**os.environ, "RUST_LOG": "debug"}
@@ -277,8 +286,7 @@ class Server:
         with open(sys.argv[2]) as f:
             return f.read()
 
-    def finish(self):
-        """Stop it, and exit with the result of the tests"""
+    def stop(self):
         ok("all processes are alive", len(servers()) == self.jobs)
         self.process.send_signal(signal.SIGTERM)
         self.process.wait()
@@ -288,4 +296,8 @@ class Server:
         ok("workers exit", not servers() and not interfaces())
         trouble = [line for line in self.log().splitlines() if any(w in line for w in ("WARN", "ERROR", "panicked"))]
         ok("nothing to warn about", not trouble, trouble[:5] or "")
+
+    def finish(self):
+        """Stop it, and exit with the result of the tests"""
+        self.stop()
         sys.exit(failed)

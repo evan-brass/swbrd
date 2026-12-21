@@ -281,6 +281,22 @@ fn send_stream(fd: RawFd, header: &[u8], data: &[u8], padding: usize) -> Result<
 	Ok(())
 }
 
+/// Consume `buf.len()` bytes that were peeked from a TLS stream. The kernel ignores MSG_TRUNC for those: it always copies.
+fn read_exact(fd: RawFd, buf: &mut [u8]) -> Result<(), Errno> {
+	let mut read = 0;
+	while read < buf.len() {
+		let rest = &mut buf[read..];
+		let ret = unsafe { libc::recv(fd, rest.as_mut_ptr().cast(), rest.len(), 0) };
+		match Errno::result(ret) {
+			Err(Errno::EINTR) => {}
+			Err(e) => return Err(e),
+			Ok(0) => return Err(Errno::ECONNRESET),
+			Ok(n) => read += n as usize,
+		}
+	}
+	Ok(())
+}
+
 /// Discard `len` bytes that were peeked from a TCP stream
 fn consume(fd: RawFd, len: usize) -> Result<(), Errno> {
 	let mut remaining = len;
@@ -569,9 +585,9 @@ impl Server {
 		match self.table.get(fd) {
 			None => {} // Closed while handling an earlier event
 			Some((Kind::Udp, _)) => self.on_udp(fd, None, bufs, meta)?,
-			Some((Kind::Tcp, _)) => {
+			Some((kind @ (Kind::Tcp | Kind::Tls), _)) => {
 				let hangup = event.is_error() || event.is_read_closed() || event.is_write_closed();
-				if self.on_tcp(fd, &mut bufs[0])? || hangup {
+				if self.on_tcp(kind, fd, &mut bufs[0])? || hangup {
 					self.close(fd);
 				}
 			}
@@ -644,9 +660,9 @@ impl Server {
 		}
 	}
 
-	/// Drain a TCP stream: peek, handle every complete frame, then discard them all at once.
+	/// Drain a TCP or TLS stream: peek, handle every complete frame, then consume them all at once.
 	/// Returns whether to close it.
-	fn on_tcp(&mut self, fd: RawFd, buf: &mut [u8]) -> Result<bool> {
+	fn on_tcp(&mut self, kind: Kind, fd: RawFd, buf: &mut [u8]) -> Result<bool> {
 		loop {
 			let ret = unsafe {
 				libc::recv(
@@ -685,15 +701,19 @@ impl Server {
 				};
 				rest = next;
 				offset += length;
-				let via = Via::Client(Kind::Tcp, fd);
+				let via = Via::Client(kind, fd);
 				if self.handle_frame(&mut pending, via, sender, 0, frame)? != Outcome::Continue {
 					close = true;
 					break;
 				}
 			}
 			self.flush(pending);
-			if offset > 0 && consume(fd, offset).is_err() {
-				close = true;
+			if offset > 0 {
+				let consumed = match kind {
+					Kind::Tls => read_exact(fd, &mut buf[..offset]), // Over the frames we've just handled
+					_ => consume(fd, offset),
+				};
+				close |= consumed.is_err();
 			}
 			if close || offset == 0 {
 				return Ok(close);
@@ -970,7 +990,7 @@ impl Server {
 		let length = msg.frame_length();
 		let frame = &response[..length];
 		let route = match respond {
-			Via::Client(Kind::Tcp, fd) => {
+			Via::Client(Kind::Tcp | Kind::Tls, fd) => {
 				if let Err(e) = send_stream(fd, frame, &[], 0) {
 					info!("Send error {e}");
 					return Ok(Outcome::Close);
@@ -1105,7 +1125,7 @@ impl Server {
 		};
 		let padding = data.len().next_multiple_of(4) - data.len();
 		let (fd, dst) = match client {
-			Client::Established(Kind::Tcp, fd) => {
+			Client::Established(Kind::Tcp | Kind::Tls, fd) => {
 				if let Err(e) = send_stream(fd, header, data, padding) {
 					debug!("Failed to deliver to stream {fd}: {e}");
 					if let (Body::Data(data), Some((_, port))) = (body, self.table.get(fd)) {
@@ -1134,14 +1154,14 @@ impl Server {
 		Ok(())
 	}
 
-	/// Serve a new TCP stream
-	pub fn on_accept(&mut self, stream: Socket, address: SocketAddr) -> io::Result<()> {
+	/// Serve a new stream, TCP or TLS
+	pub fn on_accept(&mut self, stream: Socket, kind: Kind, address: SocketAddr) -> io::Result<()> {
 		stream.set_tcp_nodelay(true)?;
 		adopt(
 			&self.registry,
 			&mut self.table,
 			stream,
-			Kind::Tcp,
+			kind,
 			address.port(),
 		)?;
 		Ok(())

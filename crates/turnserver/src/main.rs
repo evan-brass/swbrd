@@ -1,5 +1,6 @@
 mod args;
 mod channels;
+mod handoff;
 mod nonce;
 mod packet;
 mod server;
@@ -12,8 +13,8 @@ use std::{
 	io::{self, ErrorKind},
 	net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
 	os::{
-		fd::{AsRawFd, RawFd},
-		unix::process::CommandExt,
+		fd::{AsFd, AsRawFd, RawFd},
+		unix::{net::UnixDatagram, process::CommandExt},
 	},
 	process::{Child, Command},
 	time::Instant,
@@ -28,7 +29,7 @@ use nonce::Nonces;
 use quinn_udp::RecvMeta;
 use server::{BUFFER, RateLimit, STATELESS_PORT, Server, TURN_PORT, random, register};
 use socket2::{Domain, Protocol, Socket, Type};
-use table::{TICK, Table};
+use table::{Kind, TICK, Table};
 use tracing::{error, info, warn};
 use tracing_subscriber::{EnvFilter, util::SubscriberInitExt};
 use tun::Tun;
@@ -41,11 +42,12 @@ fn exit_with_parent() -> io::Result<()> {
 	}
 }
 
-/// Run this program again, with the same arguments, as a worker
-fn spawn_worker() -> Result<Child> {
+/// Run this program again, with the same arguments, as a worker. It shares our socket for TLS clients.
+fn spawn_worker(handoff: &UnixDatagram) -> Result<Child> {
 	let parent = std::process::id();
 	let mut command = Command::new(env::current_exe()?);
 	command.args(env::args_os().skip(1)).arg(args::IS_WORKER);
+	command.stdin(handoff.as_fd().try_clone_to_owned()?);
 	// SAFETY: only makes system calls
 	unsafe {
 		command.pre_exec(move || {
@@ -92,7 +94,7 @@ fn accept(listener: &Socket, server: &mut Server) {
 				let Some(address) = address.as_socket() else {
 					continue;
 				};
-				if let Err(e) = server.on_accept(stream, address) {
+				if let Err(e) = server.on_accept(stream, Kind::Tcp, address) {
 					warn!("Dropping connection from {address}: {e}");
 				}
 			}
@@ -115,6 +117,11 @@ fn main() -> Result<()> {
 	} else {
 		// Enable ipv6 forwarding
 		std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1")?;
+	};
+
+	let handoff = match args.is_worker {
+		true => handoff::inherit()?,
+		false => handoff::bind()?,
 	};
 
 	let table = Table::new()?;
@@ -148,6 +155,8 @@ fn main() -> Result<()> {
 		register(poll.registry(), socket.as_raw_fd())?;
 	}
 	register(poll.registry(), listener.as_raw_fd())?;
+	register(poll.registry(), handoff.as_raw_fd())?;
+	let handoff_token = Token(handoff.as_raw_fd() as usize);
 	let accept_token = Token(listener.as_raw_fd() as usize);
 
 	let buffer = || vec![0; BUFFER].into_boxed_slice();
@@ -172,7 +181,7 @@ fn main() -> Result<()> {
 	let mut workers = Vec::new();
 	if !args.is_worker {
 		for _ in 1..args.jobs {
-			workers.push(spawn_worker()?);
+			workers.push(spawn_worker(&handoff)?);
 		}
 	}
 
@@ -186,7 +195,7 @@ fn main() -> Result<()> {
 			v => v?,
 		}
 
-		let mut do_accept = false;
+		let (mut do_accept, mut do_receive) = (false, false);
 		for e in events.iter() {
 			let token = e.token();
 			let fd = token.0 as RawFd;
@@ -194,6 +203,8 @@ fn main() -> Result<()> {
 				server.on_tun(&mut rx)?;
 			} else if token == accept_token {
 				do_accept = true;
+			} else if token == handoff_token {
+				do_receive = true;
 			} else if !server.on_wild(fd, e.is_error(), &mut rx, &mut meta)? {
 				server.on_client(fd, e, &mut rx, &mut meta)?;
 			}
@@ -213,6 +224,9 @@ fn main() -> Result<()> {
 
 		if do_accept {
 			accept(&listener, &mut server);
+		}
+		if do_receive {
+			handoff::receive(&handoff, &mut server);
 		}
 	}
 }
