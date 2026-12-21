@@ -92,6 +92,6 @@ Messages can be read at any alignment (`Stun::id` is an `Unalign<Txid>`), so fra
 ## Outside the workspace
 
 These come from before the rewrite (the old daemons are in the history before "Clear the old daemons and packaging"), and may still assume the old servers:
-- `src/*.js`: the browser WebRTC client library. `tests/*.html` with `tests/harness.js`: browser tests that use it. `scripts/e2e.js` drives them. `scripts/gather-report.js` and `reports/` build usage reports.
+- `src/*.js`: the browser WebRTC client library. `scripts/gather-report.js` and `reports/` build usage reports.
 - `var/www/`: the public site, which `httpd` serves from `/var/www`.
-- `etc/`: the VPS's host configuration (networkd, nftables, cron). `etc/nftables.d/40-turn-stats.nft` with `scripts/turn-stats.py` and `scripts/blank-rrd.py` keep traffic statistics. They only count :3478, not TURNS through `tlsd`.
+- `etc/`: the VPS's host configuration (networkd, nftables, cron). `etc/nftables.d/40-turn-stats.nft` with `scripts/turn-stats.py` and `scripts/blank-rrd.py` keep traffic statistics: what crosses the TUNs (`turn*`) in the `forward` hook, i.e. the peer side of relayed traffic for every client transport (UDP, TCP, TLS, :8743), not client-side traffic.

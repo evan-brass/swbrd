@@ -6,8 +6,9 @@ These are deployed by hand, not by any package.
 
 ## What is counted
 
-Every ICMP/ICMPv6 packet that crosses the `turnserver` TUN interface (in either direction) is
-counted **once**, in the `forward` hook, by type:
+Every ICMP/ICMPv6 packet that crosses one of turnserver's TUN interfaces (in either direction) is
+counted **once**, in the `forward` hook, by type. Each worker process (`--jobs N`) has its own TUN,
+`turn0`, `turn1`, ..., so the rules match `"turn*"`.
 
 | nft counter    | RRD DS            | ICMPv6 type                                   |
 |----------------|-------------------|-----------------------------------------------|
@@ -35,11 +36,11 @@ the ASCII letters, so text probes count as QUIC.
 
 ## Where ICMP comes from (the direction analysis)
 
-The turnserver routes **every** relayed packet out the TUN, and only checks whether an allocation
-exists when it reads a packet back off the TUN. Allocation-to-allocation traffic therefore hairpins
-TUN -> kernel -> TUN. The turnserver sends ICMPv6 Port Unreachable (type 1 code 4) for UDP to a
-relayed address with no allocation (`crates/turnserver/src/main.rs`, "UDP For non-existant
-client"), and Packet Too Big when a client's path cannot carry the Data indication. Hetzner's
+The turnserver routes **every** relayed packet out its TUN, and only checks whether an allocation
+exists when it reads a packet back off a TUN. Allocation-to-allocation traffic therefore hairpins
+TUN -> kernel -> TUN (the same TUN, or another worker's). The turnserver sends ICMPv6 Port
+Unreachable (type 1 code 4) for UDP to a relayed address with no allocation, and ICMPv6 errors
+(Packet Too Big among them) when delivering to a client fails (`crates/turnserver/src/server.rs`). Hetzner's
 routers send no-route replies for what the relay forwards out eth0 that has nowhere to go (e.g.
 ICE pairing `::ffff:0:0/96` addresses).
 
@@ -85,6 +86,15 @@ allocs / to alloc) that was removed earlier.
 - Add or remove DS with `rrdtool tune /var/turn_stats.rrd DS:<name>:DERIVE:600:0:<max>` /
   `DEL:<name>`. Back up the RRD first. An over-long name fails with a misleading
   "Duplicate DS name:".
-- End-to-end test: send UDP from outside to an unallocated relay address in
-  `2a01:4ff:1f0:7e46:0:1::/96`. Each packet adds one to `icmp_unreach` (and to whichever
-  protocol counter its first byte selects).
+- End-to-end test: send UDP from outside to an unallocated relay address in a worker's
+  `<prefix>:<pid as two 16-bit groups>::/96` (`ip -6 route show dev turn0`). Each packet adds one
+  to `icmp_unreach` (and to whichever protocol counter its first byte selects). A /96 of no
+  running worker (old pids, scans of the /64) hits eth0.network's `Type=unreachable` route for the
+  /64 instead. The kernel answers that itself with a Destination Unreachable, code 0 (no route),
+  rate-limited by `net.ipv6.icmp.ratelimit`. It goes through `output`, so it isn't counted.
+  (`Type=blackhole` would drop silently instead.)
+- Segmentation offload: turnserver writes runs of equal-sized datagrams to the TUN as one
+  `GSO_UDP_L4` packet, and NICs with `rx-udp-gro-forwarding` on pass coalesced datagrams up. The
+  `forward` hook sees such a batch once, before it is split, so `*_packets` counts batches, not
+  datagrams, and `*_bytes` misses the UDP/IPv6 headers of all but the first. Bytes are close;
+  packets/s under-reads bulk flows (QUIC, WireGuard, RTP video) by up to the batch size.
