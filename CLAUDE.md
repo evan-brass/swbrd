@@ -33,6 +33,7 @@ scripts/test.sh e2e routed tls http      # only those: everything but `tick`, wh
 ./cycle.sh --jobs 4 --prefix <routed /64>  # build, then run turnserver under lldb with CAP_NET_ADMIN via sudo systemd-run, RUST_LOG=trace
 ./cycle-tls.sh                           # build, then run tlsd on :8443 and :5349 with the certificate of local.evan-brass.net
 ./cycle-http.sh --root <dir> --http-port 8080 --https-port 8443  # build, then run httpd
+scripts/deploy.sh build|deploy|rollback|site  # cross build the amd64 .deb (packaging/switchboard), install it on the VPS, or copy var/www there
 ```
 
 All three programs need `/run/switchboard` to exist: the scripts have systemd create it (`RuntimeDirectory`, preserved because they share it).
