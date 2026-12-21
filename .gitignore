@@ -1,1 +1,6 @@
 target
+*.pem
+*.der
+reports
+*.pcap*
+__pycache__

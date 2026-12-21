@@ -4,17 +4,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-A Linux-only TURN server (STUN/TURN over UDP and TCP on port 3478) written as a Cargo workspace (edition 2024, resolver 3) with five crates:
+A Linux-only TURN server (STUN/TURN over UDP and TCP on port 3478) written as a Cargo workspace (edition 2024, resolver 3) with four crates, plus the older JavaScript client, tests, site and host configuration (see "Outside the workspace"):
 
 - `crates/stun`: `no_std`, zero-copy STUN/TURN message encoding and decoding (only the TURN extensions needed for UDP allocations).
-- `crates/netlink`: `no_std`, zero-copy netlink message/attribute encoding and decoding. Protocol-specific types belong in wrapper modules (e.g. `netfilter.rs` for ctnetlink/conntrack). The `socket` feature adds a minimal blocking `Netlink` socket wrapper (needs std + libc).
 - `crates/tlsd`: the TLS daemon. It does handshakes on :443 and :5349, has the kernel take over the encryption (kTLS), and passes each socket to an application. In `src/`:
   - `main.rs`: startup, the event loop, and accepting. `args.rs`: the arguments.
   - `handshake.rs`: rustls's unbuffered API on peeked data. `ktls.rs`: giving the keys to the kernel. `route.rs`: choosing the application and sending it the socket.
 - `crates/httpd`: the HTTP daemon. It serves static files to the HTTPS connections that `tlsd` passes it, and redirects plain HTTP to HTTPS. In `src/`:
   - `main.rs`: startup, the event loop, accepting and receiving from `tlsd`. `args.rs`: the arguments. `handoff.rs`: receiving sockets (a copy of turnserver's).
   - `request.rs`: parsing the head (httparse) and choosing the answer. `response.rs`: opening files and writing heads. `conn.rs`: a connection's reading and sending.
-- `crates/turnserver`: the TURN server. It doesn't use `netlink` any more. In `src/`:
+- `crates/turnserver`: the TURN server. In `src/`:
   - `main.rs`: startup, worker processes and the event loop. `args.rs`: the arguments.
   - `server.rs`: the `Server` state and its event handlers.
   - `table.rs`: per-fd client state (port, lifetime, channel budget). `channels.rs`: channel bindings. `nonce.rs`: nonces.
@@ -26,9 +25,6 @@ A Linux-only TURN server (STUN/TURN over UDP and TCP on port 3478) written as a 
 
 ```sh
 cargo build                              # whole workspace
-cargo test -p netlink                    # pure encode/decode tests
-cargo test -p netlink --features socket  # adds the `route` tests, which talk to the real kernel over NETLINK_ROUTE
-cargo test -p netlink <test_name>        # single test, e.g. decode_multiple
 cargo fmt                                # .rustfmt.toml: hard_tabs = true
 cargo test -p turnserver                 # unit tests, including UDP sockets on loopback (no privileges needed)
 cargo test -p httpd                      # unit tests, including TCP on loopback and files in the temp directory
@@ -43,17 +39,15 @@ All three programs need `/run/switchboard` to exist: the scripts have systemd cr
 
 Running the server needs `CAP_NET_ADMIN` (it creates TUN devices and writes `/proc/sys/net/ipv6/conf/all/forwarding`). Without sudo, it runs in a network namespace: `unshare -rn`. `--prefix` (/64 or shorter) must be routed to this machine for peers to reach it: the default `2001:db8::/64` only works locally. Logging uses `tracing` with `RUST_LOG`.
 
-Some netlink encode tests are `#[cfg(target_endian = "little")]`. 
 `.cargo/config.toml` sets `overflow-checks = true` in release builds, and a registry minimum publish age of 3 days for new dependency versions.
 
 ## Architecture
 
-### Zero-copy pattern (stun and netlink)
-Both protocol crates use `zerocopy`-derived dynamically sized structs laid directly over a byte buffer (`Stun`, `nlmsghdr<P>`). The trailing `body` slice spans the **whole rest of the buffer**, not just the message:
-- When reading, use `frame_length()` to find where the message ends. In netlink, the next message in the same datagram starts at that offset.
-- When writing, `clear()` resets the length, and `append()` returns a writer over the free space. The writer uses `bytes::BufMut`-style `put_*` methods (`put_typ`, `put_slice`, `put_u16`, `put_xor_address`, `put_errorcode`, `put_integrity_sha1`, and for netlink `nest()`). The header length updates as attributes are written. Overflowing the buffer panics.
-- Message types are `#[repr(u8)]` enums checked with `TryFromBytes`. For example, `stun::Class::Req(Request)` / `Res(Response)`, and `netfilter::Netfilter::Ct(CtOp)`, which transmutes to and from the big-endian u16 netlink type.
-- netlink's `Protocol` trait maps a message type to its family header (`Raw`, `Single<H>`, or a custom impl such as `Netfilter`). `nlmsghdr::body()` decodes to `Body::{Msg, Ack, Done, Error, Unknown}`.
+### Zero-copy pattern (stun)
+`stun` uses `zerocopy`-derived dynamically sized structs laid directly over a byte buffer (`Stun`). The trailing `body` slice spans the **whole rest of the buffer**, not just the message:
+- When reading, use `frame_length()` to find where the message ends.
+- When writing, `clear()` resets the length, and `append()` returns a writer over the free space. The writer uses `bytes::BufMut`-style `put_*` methods (`put_typ`, `put_slice`, `put_u16`, `put_xor_address`, `put_errorcode`, `put_integrity_sha1`). The header length updates as attributes are written. Overflowing the buffer panics.
+- Message types are `#[repr(u8)]` enums checked with `TryFromBytes`. For example, `stun::Class::Req(Request)` / `Res(Response)`.
 - `stun/src/fixed.rs` is an experimental typed view of fixed-size attributes (`Fixed` enum keyed by the attribute type).
 
 Messages can be read at any alignment (`Stun::id` is an `Unalign<Txid>`), so frames are parsed where they were received. A STUN message is only misaligned after ChannelData whose length isn't a multiple of 4 in the same GRO batch.
@@ -93,3 +87,10 @@ Messages can be read at any alignment (`Stun::id` is an `Unalign<Txid>`), so fra
 - **Delivery errors:** we never fragment. The kernel keeps the path MTU per destination and refuses datagrams that exceed it (EMSGSIZE) while they're still in our buffer to quote; `IP_MTU` gives the MTU on clients' sockets. Only :8743 uses the error queue (`IP_RECVERR`): it isn't connected, so that's where the MTU is (in local entries, with port 0), and ICMP errors there may quote enough to tell the peer. A pending ICMP error fails the next send whatever its size, EMSGSIZE included, so failed sends are tried once more.
 - **Channels:** up to 4 per client, bound until the client closes. Only 0x4000 to 0x40FF are supported, so a channel is a `u8` (the second byte). Beyond either limit (and always on :8743) they are refused with a 438 without a NONCE, which makes Chrome keep using Send/Data indications: the proper error would make it prune the connection, and a NONCE would make it retry forever.
 - **Auth:** long-term credentials accept any username, with password `password` and realm `none`. Nonces are an expiry time and a truncated HMAC over that and the client's address: 60 s for clients without a socket, 1 h for the others.
+
+## Outside the workspace
+
+These come from before the rewrite (the old daemons are in the history before "Clear the old daemons and packaging"), and may still assume the old servers:
+- `src/*.js`: the browser WebRTC client library. `tests/*.html` with `tests/harness.js`: browser tests that use it. `scripts/e2e.js` drives them. `scripts/gather-report.js` and `reports/` build usage reports.
+- `var/www/`: the public site, which `httpd` serves from `/var/www`.
+- `etc/`: the VPS's host configuration (networkd, nftables, cron). `etc/nftables.d/40-turn-stats.nft` with `scripts/turn-stats.py` and `scripts/blank-rrd.py` keep traffic statistics. They only count :3478, not TURNS through `tlsd`.
