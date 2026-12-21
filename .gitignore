@@ -1,7 +1,0 @@
-target
-*.pem
-*.der
-opt
-reports
-*.pcap*
-__pycache__
