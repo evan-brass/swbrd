@@ -6,6 +6,7 @@ case "$1" in
 configure)
 	systemd-sysusers switchboard.conf
 	systemd-tmpfiles --create switchboard.conf
+	systemd-sysctl 60-switchboard.conf
 	# tlsd can't load it by using it: it doesn't have CAP_NET_ADMIN. modules-load.d loads it at boot.
 	modprobe tls || echo "switchboard: couldn't load the tls module; tlsd will fail its handshakes" >&2
 
