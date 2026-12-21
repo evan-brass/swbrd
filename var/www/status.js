@@ -1,6 +1,7 @@
 const urls = [
 	'stun:turn.evan-brass.net',
 	'turn:turn.evan-brass.net',
+	'turn:turn-4only.evan-brass.net:8743',
 	'turn:turn.evan-brass.net?transport=tcp',
 	'turns:turn.evan-brass.net?transport=tcp',
 	'turns:turn.evan-brass.net:443?transport=tcp',

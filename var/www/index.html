@@ -26,13 +26,13 @@
 }</code></pre>
 			<figcaption>Adjust your WebRTC configuration to include this server</figcaption>
 		</figure>
-		
+
 		<p>STUN is the "<em>What's my IP address</em>?" protocol used by WebRTC, Tailscale, and others.</p>
 		<p>TURN is the fallback relay protocol used by WebRTC to get through firewalls or conceal your ip address.  It's not as common nowadays since most things are hub-and-spoke with a Selective Forwarding Unit (SFU) in the center.</p>
 		<p>Unlike an SFU, a TURN relay doesn't decrypt your media/data.  It can see who you're communicating with, but not what you say.  That's a good thing for both clients and the relay.</p>
 		<p>If you do a cool WebRTC thing with this server or have questions, reach out.</p>
 		<p>WebRTC multiplexes multiple protocols over the same "UDP" socket.  The specifications say that this multiplexing is differentiated by the first byte, however you can get better classification if you look at the first two bytes.</p>
-		
+
 		<details name="demux-info" open>
 			<summary>First Byte(s) Demultiplexing Table</summary>
 			<table>
@@ -387,7 +387,7 @@
 }</code></pre>
 		</details>
 
-		
+
 
 		<h2>Usage</h2>
 
@@ -396,13 +396,15 @@
 		<img src="/img/week.svg">
 		<img src="/img/2month.svg">
 		<img src="/img/icmp-2day.svg">
-		
+
 		<h2>Service status<noscript><font color="maroon"> [Unchecked]</font></noscript></h2>
 		<p>Technically this server is reachable by way too many urls.  I've trimmed the example configuration to what I consider to be a completely functional list.  Adding more urls won't increase your connection success rate, it will only explode the ICE candidate pairings and waste bandwidth.  But even though there's no reason to use these, I still want them to work for people who haven't changed their configuration yet.</p>
 		<ul>
 			<li>stun:turn.evan-brass.net<br>
 				<em>(Redundant, browsers will still gather srflx candidates from a turn: url)</em></li>
 			<li>turn:turn.evan-brass.net</li>
+			<li>turn:turn-4only.evan-brass.net:8743<br>
+				<em>Experimental stateless IPv4 relaying.  Similar to a NAT64 gateway.</em></li>
 			<li>turn:turn.evan-brass.net?transport=tcp</li>
 			<li>turns:turn.evan-brass.net?transport=tcp<br>
 				<em>(Redundant, TLS on :443 is more likely to get through firewalls so you don't need both.)</em></li>
