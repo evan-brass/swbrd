@@ -6,6 +6,11 @@
 		<title>turn.evan-brass.net</title>
 		<meta description="A free STUN/TURN server">
 		<link rel="stylesheet" href="/main.css">
+		<style>
+		#ip-privacy:checked + pre .hide-me {
+			display: none;
+		}
+		</style>
 	</head>
 
 	<body>
@@ -13,10 +18,13 @@
 		<p>A free STUN/TURN server to jumpstart your WebRTC application.</p>
 
 		<figure>
+			<label for="ip-privacy">Preserve IP privacy</label>
+			<input id="ip-privacy" type="checkbox" checked>
 			<pre><code lang="JSON">{
 	"iceServers": [{
 		"urls": [
-			"turn:turn.evan-brass.net",
+			"turn:turn.evan-brass.net",<span class="hide-me">
+			"turn:turn-4only.evan-brass.net:8743",</span>
 			"turn:turn.evan-brass.net?transport=tcp",
 			"turns:turn.evan-brass.net:443?transport=tcp"
 		],
@@ -386,8 +394,6 @@
 	}
 }</code></pre>
 		</details>
-
-
 
 		<h2>Usage</h2>
 
