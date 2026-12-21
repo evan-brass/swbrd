@@ -24,7 +24,7 @@ use eyre::{Result, WrapErr, ensure, eyre};
 use handshake::BUFFER;
 use mio::{Events, Interest, Poll, Registry, Token, unix::SourceFd};
 use nix::{errno::Errno, libc};
-use route::{ALPN_HTTP1, ALPN_HTTP2, ALPN_TURN, App, PEEK};
+use route::{ALPN_HTTP1, ALPN_TURN, App, PEEK};
 use rustls::{
 	ServerConfig,
 	pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -259,7 +259,8 @@ fn main() -> Result<()> {
 	turns_config.enable_secret_extraction = true;
 	turns_config.alpn_protocols = vec![ALPN_TURN.into()];
 	let mut https_config = turns_config.clone();
-	https_config.alpn_protocols = [ALPN_TURN, ALPN_HTTP2, ALPN_HTTP1].map(Vec::from).into();
+	// Not h2: httpd only speaks HTTP/1.1. A preface without ALPN still goes to app-http2, which nobody serves.
+	https_config.alpn_protocols = [ALPN_TURN, ALPN_HTTP1].map(Vec::from).into();
 
 	let mut poll = Poll::new()?;
 	let mut events = Events::with_capacity(256);

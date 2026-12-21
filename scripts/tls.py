@@ -182,15 +182,17 @@ def exchange(name, stream, app, request):
     return s
 
 
-for alpn, request in (("http/1.1", H1), ("h2", H2)):
-    for offered in ((alpn,), ()):
+# h2 isn't offered (httpd only speaks HTTP/1.1), but its preface without ALPN still goes to app-http2
+for alpn, request, offers in (("http/1.1", H1, (("http/1.1",), ())), ("h2", H2, ((),))):
+    for offered in offers:
         c = context(*offered).wrap_socket(socket.create_connection(("::1", HTTPS)))
         ok(f"{alpn} negotiated", c.selected_alpn_protocol() == (alpn if offered else None))
         c.send(request)
         exchange(f"{alpn} with ALPN {offered}", c, apps[alpn], request)
 c = context("h2", "http/1.1").wrap_socket(socket.create_connection(("::1", HTTPS)))
-ok("prefers h2", c.selected_alpn_protocol() == "h2")
-apps["h2"].accept()
+ok("doesn't choose h2", c.selected_alpn_protocol() == "http/1.1")
+c.send(H1)
+exchange("http/1.1 over h2", c, apps["http/1.1"], H1)
 
 
 class Bio:
@@ -304,6 +306,7 @@ def refused(ctx, port):
         return e.reason
 
 
+ok("h2 alone", "NO_APPLICATION_PROTOCOL" in (r := refused(context("h2"), HTTPS)), r)
 ok("http on the turns port", "NO_APPLICATION_PROTOCOL" in (r := refused(context("http/1.1"), TURNS)), r)
 old = context()
 old.maximum_version = ssl.TLSVersion.TLSv1_2

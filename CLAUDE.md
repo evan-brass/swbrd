@@ -4,13 +4,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-A Linux-only TURN server (STUN/TURN over UDP and TCP on port 3478) written as a Cargo workspace (edition 2024, resolver 3) with four crates:
+A Linux-only TURN server (STUN/TURN over UDP and TCP on port 3478) written as a Cargo workspace (edition 2024, resolver 3) with five crates:
 
 - `crates/stun`: `no_std`, zero-copy STUN/TURN message encoding and decoding (only the TURN extensions needed for UDP allocations).
 - `crates/netlink`: `no_std`, zero-copy netlink message/attribute encoding and decoding. Protocol-specific types belong in wrapper modules (e.g. `netfilter.rs` for ctnetlink/conntrack). The `socket` feature adds a minimal blocking `Netlink` socket wrapper (needs std + libc).
 - `crates/tlsd`: the TLS daemon. It does handshakes on :443 and :5349, has the kernel take over the encryption (kTLS), and passes each socket to an application. In `src/`:
   - `main.rs`: startup, the event loop, and accepting. `args.rs`: the arguments.
   - `handshake.rs`: rustls's unbuffered API on peeked data. `ktls.rs`: giving the keys to the kernel. `route.rs`: choosing the application and sending it the socket.
+- `crates/httpd`: the HTTP daemon. It serves static files to the HTTPS connections that `tlsd` passes it, and redirects plain HTTP to HTTPS. In `src/`:
+  - `main.rs`: startup, the event loop, accepting and receiving from `tlsd`. `args.rs`: the arguments. `handoff.rs`: receiving sockets (a copy of turnserver's).
+  - `request.rs`: parsing the head (httparse) and choosing the answer. `response.rs`: opening files and writing heads. `conn.rs`: a connection's reading and sending.
 - `crates/turnserver`: the TURN server. It doesn't use `netlink` any more. In `src/`:
   - `main.rs`: startup, worker processes and the event loop. `args.rs`: the arguments.
   - `server.rs`: the `Server` state and its event handlers.
@@ -28,13 +31,15 @@ cargo test -p netlink --features socket  # adds the `route` tests, which talk to
 cargo test -p netlink <test_name>        # single test, e.g. decode_multiple
 cargo fmt                                # .rustfmt.toml: hard_tabs = true
 cargo test -p turnserver                 # unit tests, including UDP sockets on loopback (no privileges needed)
+cargo test -p httpd                      # unit tests, including TCP on loopback and files in the temp directory
 scripts/test.sh                          # end-to-end tests of the real binary, in network namespaces (no privileges needed, 2-3 minutes)
-scripts/test.sh e2e routed tls           # only those: everything but `tick`, which waits for a 2 minute tick. `tls` needs `sudo modprobe tls` first
+scripts/test.sh e2e routed tls http      # only those: everything but `tick`, which waits for a 2 minute tick. `tls` and `http` need `sudo modprobe tls` first
 ./cycle.sh --jobs 4 --prefix <routed /64>  # build, then run turnserver under lldb with CAP_NET_ADMIN via sudo systemd-run, RUST_LOG=trace
 ./cycle-tls.sh                           # build, then run tlsd on :8443 and :5349 with the certificate of local.evan-brass.net
+./cycle-http.sh --root <dir> --http-port 8080 --https-port 8443  # build, then run httpd
 ```
 
-Both programs need `/run/switchboard` to exist: the scripts have systemd create it (`RuntimeDirectory`, preserved because they share it).
+All three programs need `/run/switchboard` to exist: the scripts have systemd create it (`RuntimeDirectory`, preserved because they share it).
 
 Running the server needs `CAP_NET_ADMIN` (it creates TUN devices and writes `/proc/sys/net/ipv6/conf/all/forwarding`). Without sudo, it runs in a network namespace: `unshare -rn`. `--prefix` (/64 or shorter) must be routed to this machine for peers to reach it: the default `2001:db8::/64` only works locally. Logging uses `tracing` with `RUST_LOG`.
 
@@ -61,6 +66,15 @@ Messages can be read at any alignment (`Stun::id` is an `Unalign<Txid>`), so fra
 - **Choosing the application:** by port (only :443 serves HTTP), then ALPN, then the first 4 bytes, which are peeked through kTLS and so stay there for the application.
 - **Handoff:** the socket goes to `/run/switchboard/{app-http1,app-http2,app-turn}` in an empty datagram with `SCM_RIGHTS`, and is dropped if nobody listens there. It is deregistered first, because epoll registrations belong to the open file and not to our fd. It is non-blocking and has `TCP_NODELAY`. We keep nothing: alerts and KeyUpdates are read errors (EIO) for the application.
 - **Timeouts:** every 10 s, connections on which nothing arrived for 10 s are closed, going by `TCP_INFO`.
+
+### httpd
+- **One process, one `mio` loop**, HTTP/1.1 only (hyper has no sans-io API, and HTTP/2 isn't worth an async runtime). `tlsd` doesn't offer `h2` for that reason. The listener's token is `usize::MAX`, the handoff socket's `usize::MAX - 1`, and a connection's is its index in the slab. Accepting and receiving go after the other events of a batch, as in `tlsd`.
+- **Sources:** plain HTTP on `[::]:80` (`--http-port`), and HTTPS clients through `/run/switchboard/app-http1`, which `httpd` binds (replacing what was there). Those are already non-blocking with `TCP_NODELAY`, and the kernel does their encryption.
+- **Plain HTTP** is redirected (301) to `https://<host without port>[:--https-port]<target>`, except for GET/HEAD under `/.well-known/acme-challenge/`, which is served from the root so that certbot's `--webroot` works.
+- **No buffers per connection** for requests: heads are peeked into one shared 8 KiB buffer (more doesn't fit: 431), and consumed once answered with `recv(MSG_TRUNC)`. That discards on TCP and copies on kTLS, which ignores the flag. One request at a time: pipelined ones wait in the socket. Requests with a body get their answer and the connection is closed, because we don't read bodies.
+- **Files** are opened with `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` relative to the root, so nothing outside it can be reached, symlinks included, and `O_NONBLOCK` so that a FIFO can't block. Only GET and HEAD, only regular files, and a trailing `/` means `index.html`. A directory without the `/` is redirected. `If-Modified-Since` gets 304s, and every file gets `Cache-Control: public, max-age=259200`. No ranges or compression.
+- **Sending:** the head with `MSG_MORE`, then the file with `sendfile`, which kTLS encrypts in the kernel. A head that didn't fit is kept until the socket is writable.
+- **Closing:** when we close, we `shutdown(SHUT_WR)` and discard what arrives until the client closes, for about 5 s, so that a reset can't destroy the response. Connections without progress for 60 s are closed, checked every 10 s.
 
 ### turnserver
 - **TLS clients** come from `tlsd` through `/run/switchboard/app-turn`. Unix sockets have no `SO_REUSEPORT`, so the first process binds it (replacing what was there) and the workers inherit it as their stdin: whichever wakes first takes the waiting sockets. They are `Kind::Tls`: streams like TCP, except that the kernel ignores `MSG_TRUNC` for kTLS, so frames are consumed by reading them over the ones just handled.

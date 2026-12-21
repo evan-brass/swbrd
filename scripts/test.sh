@@ -1,6 +1,6 @@
 #!/bin/bash
-# Build turnserver and tlsd, then run the end-to-end tests (all of them, or those named) at the same time, each in network
-# namespaces of its own. Needs no privileges, and doesn't touch the host's network. The `tls` test needs the
+# Build turnserver, tlsd and httpd, then run the end-to-end tests (all of them, or those named) at the same time, each in network
+# namespaces of its own. Needs no privileges, and doesn't touch the host's network. The `tls` and `http` tests need the
 # kernel's tls module, which can't be loaded from there: `sudo modprobe tls` first.
 set -e
 cd "$(dirname "$0")/.."
@@ -8,10 +8,10 @@ cargo build
 logs=target/test-logs
 mkdir -p "$logs"
 # A copy, so that a build in the meantime doesn't matter
-cp --remove-destination target/debug/turnserver target/debug/tlsd "$logs/"
+cp --remove-destination target/debug/turnserver target/debug/tlsd target/debug/httpd "$logs/"
 
 tests=("$@")
-[ $# -gt 0 ] || tests=(e2e routed tick tls)
+[ $# -gt 0 ] || tests=(e2e routed tick tls http)
 pids=()
 for t in "${tests[@]}"; do
 	timeout -k 5 240 unshare --kill-child -rnpf --mount-proc python3 -B "scripts/$t.py" "$logs/turnserver" "$logs/$t.server.log" >"$logs/$t.log" 2>&1 &
