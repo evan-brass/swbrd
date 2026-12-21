@@ -1,5 +1,5 @@
 <!doctype html>
-<script src="/livereload.js"></script>
+<script type="_application/javascript" src="/livereload.js"></script>
 <script>
 	function state(transitions) {
 		return new Promise((res) => {
@@ -21,7 +21,9 @@
 					"turn:192.168.10.200:8743",
 					"turn:192.168.10.200?transport=tcp",
 					"turn:[2001:470:eb23::200]",
-					"turn:[2001:470:eb23::200]?transport=tcp"
+					"turn:[2001:470:eb23::200]?transport=tcp",
+					"turns:local.evan-brass.net?transport=tcp",
+					"turns:local.evan-brass.net:443?transport=tcp"
 				],
 				"username": "user",
 				"credential": "password"
@@ -31,7 +33,7 @@
 </script>
 
 <!-- Allocation Testing -->
-<script type="_module">
+<script type="module">
 	const config = JSON.parse(document.getElementById('webrtc-config').textContent);
 	const t = new RTCPeerConnection(config);
 	t.addEventListener("icecandidate", ({ candidate }) => {
@@ -45,7 +47,7 @@
 </script>
 
 <!-- Relay Testing -->
-<script type="module">
+<script type="_module">
 	const config = {
 		...JSON.parse(document.getElementById("webrtc-config").textContent),
 		iceTransportPolicy: "relay", // Force relaying to test
@@ -58,7 +60,33 @@
 		({ target: { connectionState } }) => console.log(connectionState),
 	);
 
-	a.createDataChannel("");
+	// Pass some random data:
+	const dc = a.createDataChannel("test");
+	dc.addEventListener('open', async () => {
+		let waits = 0;
+		const counter = document.createElement('div');
+		document.body.appendChild(counter);
+		dc.bufferedAmountLowThreshold = 10_000;
+		for (;;) {
+			if (dc.bufferedAmount > dc.bufferedAmountLowThreshold) {
+				await state({ 'bufferedamountlow': dc });
+				counter.innerText = `${dc.label} waited for bufferedamountlow ${++waits} times.`;
+			}
+			const data = crypto.getRandomValues(new Uint8Array(64));
+			dc.send(data);
+		}
+	});
+	b.addEventListener('datachannel', ({ channel }) => {
+		channel.binaryType = 'arraybuffer';
+		let data_recv = 0;
+		const counter = document.createElement('div');
+		document.body.appendChild(counter);
+		channel.addEventListener('message', ({ data }) => {
+			data_recv += data.byteLength;
+			counter.innerText = `${channel.label} received ${data_recv} bytes`;
+		});
+	});
+
 	await a.setLocalDescription();
 
 	while (a.iceGatheringState != "complete")

@@ -1,3 +1,5 @@
+#![allow(clippy::zero_prefixed_literal)]
+
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned};
 
 #[repr(C, align(4))]
