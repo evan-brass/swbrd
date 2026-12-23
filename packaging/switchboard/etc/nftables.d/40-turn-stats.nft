@@ -37,6 +37,8 @@ table inet turn_stats {
         chain forward {
                 type filter hook forward priority 15; policy accept;
                 iifname != "turn*" oifname != "turn*" return
+                # dtlsd's ICE answers. The rest of its traffic with TURN clients is local, so isn't seen here.
+                iifname "dtls0" return
                 meta l4proto { icmp, ipv6-icmp } goto count_icmp
                 meta l4proto != udp return
 

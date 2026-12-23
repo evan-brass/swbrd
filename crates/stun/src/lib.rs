@@ -300,6 +300,18 @@ impl AttrWriter<'_> {
 			.reduce_over_prefix(|chunk| authkey.update(chunk));
 		self.put_slice(&authkey.finalize_fixed().0);
 	}
+	/// Must be the last attribute
+	pub fn put_fingerprint(&mut self) {
+		self.put_typ(known::FINGERPRINT);
+		self.target.length.set(0);
+
+		// As for the integrity, the length has to include this attribute
+		self.prefix.length.update(|v| v + 8);
+		let mut crc = !0;
+		self.prefix
+			.reduce_over_prefix(|chunk| crc = crc32(crc, chunk));
+		self.put_u32(!crc ^ 0x5354_554e);
+	}
 	pub fn put_address(&mut self, addr: SocketAddr) -> &mut Self {
 		match addr {
 			SocketAddr::V4(v4) => self.put_slice(addr::Addr::from(v4).as_bytes()),
@@ -318,6 +330,28 @@ impl AttrWriter<'_> {
 		}
 		self
 	}
+}
+
+/// Continue a CRC-32 (ISO-HDLC), without the inversions at its start and end
+fn crc32(crc: u32, data: &[u8]) -> u32 {
+	const TABLE: [u32; 256] = {
+		let mut table = [0; 256];
+		let mut i = 0;
+		while i < table.len() {
+			let mut crc = i as u32;
+			let mut bit = 0;
+			while bit < 8 {
+				crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+				bit += 1;
+			}
+			table[i] = crc;
+			i += 1;
+		}
+		table
+	};
+	data.iter().fold(crc, |crc, byte| {
+		(crc >> 8) ^ TABLE[(crc as u8 ^ byte) as usize]
+	})
 }
 
 #[repr(u8)]
@@ -345,6 +379,41 @@ impl From<Transport> for RequestedTransport {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The response of RFC 5769 §2.2, whose FINGERPRINT covers everything before it
+	#[test]
+	fn fingerprint() {
+		assert_eq!(!crc32(!0, b"123456789"), 0xcbf4_3926);
+		let mut expected = [0; 80];
+		let attributes = [
+			&[0x01, 0x01, 0x00, 0x3c, 0x21, 0x12, 0xa4, 0x42][..],
+			&[
+				0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34, 0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae,
+			],
+			&[0x80, 0x22, 0x00, 0x0b],
+			b"test vector ",
+			&[
+				0x00, 0x20, 0x00, 0x08, 0x00, 0x01, 0xa1, 0x47, 0xe1, 0x12, 0xa6, 0x43,
+			],
+			&[0x00, 0x08, 0x00, 0x14],
+			&[0x2b, 0x91, 0xf5, 0x99, 0xfd, 0x9e, 0x90, 0xc3, 0x8c, 0x74],
+			&[0x89, 0xf9, 0x2a, 0xf9, 0xba, 0x53, 0xf0, 0x6b, 0xe7, 0xd7],
+			&[0x80, 0x28, 0x00, 0x04, 0xc0, 0x7d, 0x4c, 0x96],
+		];
+		let mut at = 0;
+		for part in attributes {
+			expected[at..at + part.len()].copy_from_slice(part);
+			at += part.len();
+		}
+		assert_eq!(at, expected.len());
+
+		let mut buf = expected;
+		buf[72..].fill(0);
+		let msg = Stun::try_mut_from_bytes(&mut buf).unwrap();
+		msg.length.set(U16::new(52));
+		msg.append().put_fingerprint();
+		assert_eq!(buf, expected);
+	}
 
 	#[test]
 	fn any_alignment() {

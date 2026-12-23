@@ -8,7 +8,7 @@ After=network-online.target systemd-tmpfiles-setup.service
 # Type=exec: `systemctl start` fails on a binary that can't start, which deploy.sh checks
 Type=exec
 User=swbrd
-# Creating the TUN devices, and enabling IPv6 forwarding
+# Creating the TUN devices
 AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
 NoNewPrivileges=yes

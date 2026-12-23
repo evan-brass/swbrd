@@ -1,0 +1,26 @@
+[Unit]
+Description=switchboard DTLS daemon
+Documentation=https://github.com/evan-brass/swbrd
+Wants=network-online.target
+# The address that SCTP listens on has to be there already
+After=network-online.target systemd-modules-load.service systemd-tmpfiles-setup.service
+
+[Service]
+Type=exec
+User=swbrd
+# NET_ADMIN: creating the TUN device and routing to it. With BPF: the sk_lookup program.
+# NET_RAW: unbinding associations from the TUN
+AmbientCapabilities=CAP_NET_ADMIN CAP_BPF CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_BPF CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+# One fd per client
+LimitNOFILE=131072
+EnvironmentFile=/etc/default/switchboard
+ExecStart=/usr/libexec/switchboard/dtlsd $DTLSD_ARGS
+
+[Install]
+WantedBy=multi-user.target

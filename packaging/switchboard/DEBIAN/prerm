@@ -1,6 +1,6 @@
 #!/bin/sh
 set -e
-UNITS="switchboard-turn-stats.timer switchboard-tlsd.service switchboard-httpd.service switchboard-turnserver.service"
+UNITS="switchboard-turn-stats.timer switchboard-tlsd.service switchboard-httpd.service switchboard-dtlsd.service switchboard-turnserver.service"
 
 case "$1" in
 remove)

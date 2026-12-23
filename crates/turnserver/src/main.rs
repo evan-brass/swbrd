@@ -114,10 +114,11 @@ fn main() -> Result<()> {
 	let args = Args::parse(argv.into_iter())?;
 	if args.is_worker {
 		exit_with_parent()?; // Again, because an exec that gains capabilities forgets it
-	} else {
-		// Enable ipv6 forwarding
-		std::fs::write("/proc/sys/net/ipv6/conf/all/forwarding", "1")?;
-	};
+	} else if std::fs::read("/proc/sys/net/ipv6/conf/all/forwarding")?.trim_ascii() == b"0" {
+		warn!(
+			"IPv6 forwarding is off, so nothing will be relayed: sysctl net.ipv6.conf.all.forwarding=1"
+		);
+	}
 
 	let handoff = match args.is_worker {
 		true => handoff::inherit()?,

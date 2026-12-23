@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+	"crates/dtlsd",
 	"crates/httpd",
 	"crates/stun",
 	"crates/tlsd",

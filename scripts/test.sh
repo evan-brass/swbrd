@@ -1,20 +1,37 @@
 #!/bin/bash
-# Build turnserver, tlsd and httpd, then run the end-to-end tests (all of them, or those named) at the same time, each in network
-# namespaces of its own. Needs no privileges, and doesn't touch the host's network. The `tls` and `http` tests need the
-# kernel's tls module, which can't be loaded from there: `sudo modprobe tls` first.
+# Build the daemons, then run the end-to-end tests (all but `dtls`, or those named) at the same time, each in network
+# namespaces of its own. They need no privileges, and don't touch the host's network. The `tls` and `http` tests need the
+# kernel's tls module, which can't be loaded from there: `sudo modprobe tls` first. `dtls` uses sudo, because loading a BPF
+# program needs real root.
 set -e
 cd "$(dirname "$0")/.."
 cargo build
 logs=target/test-logs
 mkdir -p "$logs"
 # A copy, so that a build in the meantime doesn't matter
-cp --remove-destination target/debug/turnserver target/debug/tlsd target/debug/httpd "$logs/"
+cp --remove-destination target/debug/turnserver target/debug/tlsd target/debug/httpd target/debug/dtlsd "$logs/"
 
 tests=("$@")
 [ $# -gt 0 ] || tests=(e2e routed tick tls http)
+if [[ " ${tests[*]} " == *" dtls "* ]]; then
+	unit=$(cargo test -p dtlsd --no-run 2>&1 | sed -n 's/.*(\(.*\/dtlsd-[0-9a-f]*\)).*/\1/p')
+	cp --remove-destination "$unit" "$logs/dtlsd-unit"
+	sudo true # Ask for the password now, if it takes one
+fi
+
+run() {
+	case $1 in
+	dtls)
+		sudo timeout 30 unshare -n "$logs/dtlsd-unit" --ignored &&
+			sudo timeout -k 5 100 unshare --kill-child -nmpf --mount-proc python3 -B scripts/dtls.py "$logs/turnserver" "$logs/dtls.server.log"
+		;;
+	*) timeout -k 5 240 unshare --kill-child -rnpf --mount-proc python3 -B "scripts/$1.py" "$logs/turnserver" "$logs/$1.server.log" ;;
+	esac
+}
 pids=()
 for t in "${tests[@]}"; do
-	timeout -k 5 240 unshare --kill-child -rnpf --mount-proc python3 -B "scripts/$t.py" "$logs/turnserver" "$logs/$t.server.log" >"$logs/$t.log" 2>&1 &
+	: >"$logs/$t.server.log"
+	run "$t" >"$logs/$t.log" 2>&1 &
 	pids+=($!)
 done
 status=0

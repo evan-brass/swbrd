@@ -266,6 +266,7 @@ class Server:
     def __init__(self, jobs=1):
         self.jobs = jobs
         sh(f"ip link set lo up; ip -6 addr add {PEER}/128 dev lo nodad")
+        sh("echo 1 >/proc/sys/net/ipv6/conf/all/forwarding")
         # Our own, where tlsd and the applications meet
         sh("mount -t tmpfs tmpfs /run; mkdir /run/switchboard")
         self.start()

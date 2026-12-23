@@ -1,5 +1,5 @@
 <!doctype html>
-<script type="_application/javascript" src="/livereload.js"></script>
+<script type="application/javascript" src="/livereload.js"></script>
 <script>
 	function state(transitions) {
 		return new Promise((res) => {
@@ -33,7 +33,7 @@
 </script>
 
 <!-- Allocation Testing -->
-<script type="module">
+<script type="_module">
 	const config = JSON.parse(document.getElementById('webrtc-config').textContent);
 	const t = new RTCPeerConnection(config);
 	t.addEventListener("icecandidate", ({ candidate }) => {
@@ -99,4 +99,55 @@
 		await state({ icegatheringstatechange: b });
 
 	await a.setRemoteDescription(b.localDescription);
+</script>
+
+<!-- dtlsd testing: through the VPS's TLS TURN to dtlsd on fd01::/96 -->
+<script type="module">
+	import { Conn } from "/src/conn.js";
+
+	const start = performance.now();
+	const log = (...args) => {
+		const at = `+${((performance.now() - start) / 1000).toFixed(3)}s`;
+		console.log(at, ...args);
+		const line = document.createElement('pre');
+		line.textContent = [at, ...args].map((a) => typeof a == 'string' ? a : JSON.stringify(a)).join(' ');
+		document.body.appendChild(line);
+	};
+
+	const conn = await Conn.to_domain({ timeout: 20_000 });
+	log('connecting to', conn.pid.fingerprint);
+
+	// Which path is in use, and what DTLS negotiated
+	let last_path;
+	const path = async () => {
+		const stats = await conn.getStats();
+		const all = Array.from(stats.values());
+		const transport = all.find((s) => s.type == 'transport');
+		// Firefox has no transport stats
+		const pair = stats.get(transport?.selectedCandidatePairId) ?? all.find((s) => s.type == 'candidate-pair' && s.selected);
+		const [local, remote] = [stats.get(pair?.localCandidateId), stats.get(pair?.remoteCandidateId)];
+		if (!local || !remote) return;
+		const now = `${local.candidateType} ${local.relayProtocol ?? local.protocol} ${local.address}:${local.port} -> ${remote.address}:${remote.port}`;
+		if (now == last_path) return;
+		last_path = now;
+		const { dtlsState, tlsVersion, dtlsCipher } = transport ?? {};
+		log('path', now, { dtlsState, tlsVersion, dtlsCipher });
+	};
+	setInterval(path, 1000);
+
+	conn.addEventListener('connectionstatechange', () => {
+		log('connection', conn.connectionState);
+		path();
+	});
+	conn.addEventListener('iceconnectionstatechange', () => log('ice', conn.iceConnectionState));
+	conn.addEventListener('icecandidateerror', ({ url, errorCode, errorText }) => log('candidate error', url, errorCode, errorText));
+
+	// dtlsd hands the association to whoever listens on /run/switchboard/app-sctp. If nobody does, it closes right after opening.
+	conn.dc.addEventListener('open', () => {
+		log('dc0 open');
+		conn.dc.send('poke');
+	});
+	conn.dc.addEventListener('message', ({ data }) => log('dc0 message', typeof data == 'string' ? data : `${data.byteLength} bytes`));
+	conn.dc.addEventListener('close', () => log('dc0 closed'));
+	conn.dc.addEventListener('error', ({ error }) => log('dc0 error', error?.message ?? String(error)));
 </script>

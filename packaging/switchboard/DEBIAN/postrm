@@ -5,6 +5,7 @@ case "$1" in
 remove|purge)
 	[ -d /run/systemd/system ] && systemctl daemon-reload || true
 	nft destroy table inet turn_stats 2>/dev/null || true
+	nft destroy table inet turn_input 2>/dev/null || true
 	;;
 esac
 case "$1" in

@@ -61,7 +61,7 @@ export class Conn extends RTCPeerConnection {
 		username = 'user',
 		credential = 'password',
 		...config
-	}) {
+	} = {}) {
 		return await this.to_deter({
 			...config,
 			adjustment: {

@@ -14,12 +14,12 @@ TARGET=x86_64-unknown-linux-gnu
 ARCH=amd64
 POOL=/var/cache/switchboard-debs  # on the VPS: the installed .debs, for rollback
 KEEP=5
-UNITS='switchboard-turnserver switchboard-httpd switchboard-tlsd switchboard-turn-stats.timer'
+UNITS='switchboard-turnserver switchboard-dtlsd switchboard-httpd switchboard-tlsd switchboard-turn-stats.timer'
 
 cd "$(dirname "$0")/.."
 
 build() {
-	cargo build --release --target $TARGET -p turnserver -p tlsd -p httpd
+	cargo build --release --target $TARGET -p turnserver -p tlsd -p dtlsd -p httpd
 	version=$(git log -1 --format=%cd --date=format-local:%Y%m%d%H%M%S)+g$(git rev-parse --short HEAD)
 	git diff --quiet HEAD -- || version=$version.dirty$(date -u +%Y%m%d%H%M%S)
 
@@ -27,7 +27,7 @@ build() {
 	rm -rf $stage
 	mkdir -p $stage
 	cp -r packaging/switchboard/. $stage/
-	for bin in turnserver tlsd httpd; do
+	for bin in turnserver tlsd dtlsd httpd; do
 		install -D -m 0755 target/$TARGET/release/$bin $stage/usr/libexec/switchboard/$bin
 	done
 	# Whatever the umask was at checkout
