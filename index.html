@@ -139,15 +139,39 @@
 		log('connection', conn.connectionState);
 		path();
 	});
+	conn.addEventListener('signalingstatechange', () => log('signaling', conn.signalingState));
 	conn.addEventListener('iceconnectionstatechange', () => log('ice', conn.iceConnectionState));
 	conn.addEventListener('icecandidateerror', ({ url, errorCode, errorText }) => log('candidate error', url, errorCode, errorText));
 
-	// dtlsd hands the association to whoever listens on /run/switchboard/app-sctp. If nobody does, it closes right after opening.
+	// swbrd echoes binary messages, and answers Conn's offers (text)
+	const echo = document.createElement('pre');
+	document.body.appendChild(echo);
+	const sent = new Map();
+	let [count, echoed, wrong] = [0, 0, 0];
+	const ping = () => {
+		if (conn.dc.readyState != 'open') return;
+		// Its number, then random bytes, at a different size each time
+		const data = crypto.getRandomValues(new Uint8Array(4 + (count * 997) % 20_000));
+		new DataView(data.buffer).setUint32(0, ++count);
+		sent.set(count, { data, at: performance.now() });
+		conn.dc.send(data);
+	};
 	conn.dc.addEventListener('open', () => {
 		log('dc0 open');
-		conn.dc.send('poke');
+		ping();
+		setInterval(ping, 1000);
 	});
-	conn.dc.addEventListener('message', ({ data }) => log('dc0 message', typeof data == 'string' ? data : `${data.byteLength} bytes`));
+	conn.dc.addEventListener('message', ({ data }) => {
+		if (typeof data == 'string') return log('dc0 text', data);
+		const got = new Uint8Array(data);
+		const n = got.length >= 4 ? new DataView(data).getUint32(0) : 0;
+		const ping = sent.get(n);
+		sent.delete(n);
+		if (ping?.data.length == got.length && got.every((b, i) => b == ping.data[i])) echoed += 1;
+		else wrong += 1;
+		const rtt = ping ? (performance.now() - ping.at).toFixed(1) : '?';
+		echo.textContent = `echo: ${echoed} of ${count} matched, ${wrong} wrong, last ${got.length} bytes in ${rtt} ms`;
+	});
 	conn.dc.addEventListener('close', () => log('dc0 closed'));
 	conn.dc.addEventListener('error', ({ error }) => log('dc0 error', error?.message ?? String(error)));
 </script>

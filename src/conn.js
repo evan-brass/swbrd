@@ -280,17 +280,20 @@ export class Conn extends RTCPeerConnection {
 					// HACK: Looks like Chrome is the dumbass in this situation.  It's advertising 'a=setup:actpass' even though the DTLS handshake has already been completed.  Firefox doesn't help us in this situation because it seems to pick 'a=setup:active' by default even though it was passive during setup.
 					// Fuck my life.  We need to replace 'a=setup:actpass' with the actual value as taken from the current description.
 					// Because we max bundling is in our overrides, there should only be ~one~ setup line.
-					const description = this.localDescription;
+					// RTCSessionDescription is read-only in Firefox, so make our own.
+					const { type, sdp } = this.localDescription;
 					const { 0: current_setup } = this.currentLocalDescription.sdp.match(
 						/a=setup:.+/img,
 					);
-					description.sdp = description.sdp.replace(
-						/a=setup:actpass/img,
-						current_setup,
-					);
+					const description = {
+						type,
+						sdp: sdp.replace(/a=setup:actpass/img, current_setup),
+					};
 
 					this.#dc.send(JSON.stringify({ description }));
-				} catch { /* noop */ }
+				} catch (e) {
+					console.error('Failed to send a description', e);
+				}
 			} else if (remote_desc) {
 				const desc = remote_desc;
 				remote_desc = false;

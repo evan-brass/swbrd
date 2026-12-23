@@ -161,7 +161,12 @@ impl Server {
 			return debug!("{to} is taken, by another port");
 		}
 		self.drive(x, |connection, now, out, on| {
-			connection.on_datagram(path, data, now, out, on)
+			let (is_connected, before) = (connection.certificate().is_some(), connection.path());
+			connection.on_datagram(path, data, now, out, on)?;
+			if is_connected && connection.path() != before {
+				info!("{to} moved: now {from}, at {}", path.local);
+			}
+			Ok(())
 		});
 	}
 
@@ -351,7 +356,13 @@ impl Server {
 				continue;
 			};
 			let public = SocketAddrV6::new(*peer.ip(), entry.port, 0, 0);
-			match handoff::send(&self.handoff, association.as_fd(), public, certificate) {
+			match handoff::send(
+				&self.handoff,
+				association.as_fd(),
+				public,
+				entry.connection.fingerprint(),
+				certificate,
+			) {
 				Ok(()) => debug!("Handed off {public}"),
 				Err(e) => warn!("Dropping the association of {public}: {e} during handoff"),
 			}

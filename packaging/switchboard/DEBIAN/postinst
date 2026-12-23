@@ -1,6 +1,6 @@
 #!/bin/sh
 set -e
-UNITS="switchboard-turnd.service switchboard-dtlsd.service switchboard-httpd.service switchboard-tlsd.service switchboard-turn-stats.timer"
+UNITS="switchboard-turnd.service switchboard-swbrd.service switchboard-dtlsd.service switchboard-httpd.service switchboard-tlsd.service switchboard-turn-stats.timer"
 
 case "$1" in
 # The abort-*: prerm stopped the units, and nothing came of it

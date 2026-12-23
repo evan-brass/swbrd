@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build the daemons, then run the end-to-end tests (all but `dtls`, or those named) at the same time, each in network
 # namespaces of its own. They need no privileges, and don't touch the host's network. The `tls` and `http` tests need the
-# kernel's tls module, which can't be loaded from there: `sudo modprobe tls` first. `dtls` uses sudo, because loading a BPF
+# kernel's tls module, which can't be loaded from there: `sudo modprobe tls` first, and `swbrd` needs `sudo modprobe sctp`. `dtls` uses sudo, because loading a BPF
 # program needs real root.
 set -e
 cd "$(dirname "$0")/.."
@@ -9,10 +9,10 @@ cargo build
 logs=target/test-logs
 mkdir -p "$logs"
 # A copy, so that a build in the meantime doesn't matter
-cp --remove-destination target/debug/turnd target/debug/tlsd target/debug/httpd target/debug/dtlsd "$logs/"
+cp --remove-destination target/debug/turnd target/debug/tlsd target/debug/httpd target/debug/dtlsd target/debug/swbrd "$logs/"
 
 tests=("$@")
-[ $# -gt 0 ] || tests=(e2e routed tick tls http)
+[ $# -gt 0 ] || tests=(e2e routed tick tls http swbrd)
 if [[ " ${tests[*]} " == *" dtls "* ]]; then
 	unit=$(cargo test -p dtlsd --no-run 2>&1 | sed -n 's/.*(\(.*\/dtlsd-[0-9a-f]*\)).*/\1/p')
 	cp --remove-destination "$unit" "$logs/dtlsd-unit"

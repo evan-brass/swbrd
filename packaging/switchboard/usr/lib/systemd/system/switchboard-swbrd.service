@@ -1,0 +1,24 @@
+[Unit]
+Description=switchboard application, for the data channels of dtlsd's clients
+Documentation=https://github.com/evan-brass/swbrd
+After=systemd-tmpfiles-setup.service
+
+[Service]
+Type=exec
+User=swbrd
+# Everything it does is on sockets that dtlsd gives it
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/run/switchboard
+Restart=on-failure
+# One fd per client
+LimitNOFILE=131072
+EnvironmentFile=/etc/default/switchboard
+ExecStart=/usr/libexec/switchboard/swbrd $SWBRD_ARGS
+
+[Install]
+WantedBy=multi-user.target

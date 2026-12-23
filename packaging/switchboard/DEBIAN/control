@@ -9,10 +9,10 @@ Depends: systemd, libc6 (>= 2.39), libgcc-s1, nftables, rrdtool, python3
 Conflicts: swbrd-turnserver, swbrd-dtls-proxy, swbrd-turn-stats
 Suggests: certbot
 Homepage: https://github.com/evan-brass/swbrd
-Description: TURN server, TLS and DTLS daemons, and static HTTP server
- turnd relays for WebRTC clients over UDP, TCP and (through tlsd) TLS,
- relaying to peers through TUN devices. tlsd does the TLS handshakes on :443
- and :5349, hands the encryption to the kernel (kTLS) and passes each socket to
- turnd or httpd. dtlsd answers WebRTC clients that connect without
- signaling, and passes their SCTP associations to an application. httpd serves /var/www over HTTPS, and redirects plain
- HTTP to HTTPS.
+Description: TURN server, TLS and DTLS daemons, WebRTC application and static HTTP server
+ turnd relays for WebRTC clients over UDP, TCP and (through tlsd) TLS, relaying
+ to peers through TUN devices. tlsd does the TLS handshakes on :443 and :5349,
+ hands the encryption to the kernel (kTLS) and passes each socket to turnd or
+ httpd. dtlsd answers WebRTC clients that connect without signaling, and passes
+ their SCTP associations to swbrd, which handles their data channels. httpd
+ serves /var/www over HTTPS, and redirects plain HTTP to HTTPS.

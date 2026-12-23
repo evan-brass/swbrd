@@ -7,6 +7,7 @@ use std::{
 };
 
 use dimpl::{Config, Dtls, DtlsCertificate, Output};
+use sha2::{Digest, Sha256};
 
 use crate::{packet::Sctp, sctp};
 
@@ -88,6 +89,8 @@ pub struct Connection {
 	is_connected: bool,
 	/// Set before the client has proven that it's his: only counts once we're connected
 	certificate: Vec<u8>,
+	/// The SHA-256 of our certificate
+	fingerprint: [u8; 32],
 	/// How much we may still send, until we're connected
 	budget: usize,
 	/// When the last authentic record arrived
@@ -105,6 +108,7 @@ impl Connection {
 		now: Instant,
 	) -> Self {
 		Self {
+			fingerprint: Sha256::digest(&certificate.certificate).into(),
 			dtls: Dtls::new_auto(config, certificate, now),
 			path,
 			is_connected: false,
@@ -123,6 +127,15 @@ impl Connection {
 	/// The client's certificate, once it has proven to have its key
 	pub fn certificate(&self) -> Option<&[u8]> {
 		self.is_connected.then_some(&self.certificate)
+	}
+
+	pub fn fingerprint(&self) -> &[u8; 32] {
+		&self.fingerprint
+	}
+
+	/// Where we send
+	pub fn path(&self) -> Path {
+		self.path
 	}
 
 	pub fn is_idle(&self, now: Instant) -> bool {

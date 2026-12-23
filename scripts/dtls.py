@@ -8,6 +8,7 @@ import ctypes
 import fcntl
 import hashlib
 import hmac
+import json
 import os
 import select
 import signal
@@ -25,6 +26,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from OpenSSL import SSL
 
 from turn import BIND, COOKIE, INTEGRITY, SUCCESS, USERNAME, XOR_MAPPED, Message, attribute, message, ok, sh
+import sctp
 import turn
 
 PREFIX = "2001:db8:7:8"
@@ -283,7 +285,7 @@ def handed_off():
     data, control, _, _ = app.recvmsg(65536, 1000)
     ((_, _, fd),) = control
     s = socket.socket(fileno=struct.unpack("i", fd)[0])
-    return s, socket.inet_ntop(socket.AF_INET6, data[:16]), struct.unpack("!H", data[16:18])[0], data[18:]
+    return s, socket.inet_ntop(socket.AF_INET6, data[:16]), struct.unpack("!H", data[16:18])[0], data[18:50], data[50:]
 
 
 def accepted(browser):
@@ -335,9 +337,10 @@ ok("other ports are unaffected", (m := c.receive()) and turn.ICMP in m.attribute
 # ---- Handoff
 
 b.associate()
-s, ip, port, der = accepted(b)
+s, ip, port, fingerprint, der = accepted(b)
 mirror = address(server.mirror, b.x)
 ok("public address", (ip, port) == (mirror, b.port), (ip, port))
+ok("our fingerprint", fingerprint == expected.fingerprint(hashes.SHA256()))
 ok("certificate", der == b.certificate.public_bytes(DER))
 ok("the association's peer", s.getpeername()[:2] == (mirror, 5000), s.getpeername())
 ok("non-blocking", not os.get_blocking(s.fileno()))
@@ -372,6 +375,7 @@ b.sctp.send(b"moved")
 b.pump()
 s.send(b"found you")
 b.pump()
+ok("which is logged", " moved: now " in server.log())
 ok("follows the client", (got := receive(b.sctp)) == b"found you", got)
 ok("answers from the address it's sent to", b.source == b.to(), b.source)
 ok("the association survives", (got := receive(s)) == b"moved", got)
@@ -439,7 +443,7 @@ ok("closing DTLS ends the association", reset)
 again = Browser(b.x, 23456)
 ok("the address is free again", again.handshake())
 again.associate()
-s2, _, _, der = accepted(again)
+s2, *_, der = accepted(again)
 ok("and has the new certificate", der == again.certificate.public_bytes(DER) != b.certificate.public_bytes(DER))
 
 # ---- Restarting, while an application still has a socket
@@ -458,9 +462,40 @@ enter_clients()
 c = Browser(b.x, 23456)
 ok("handshake after a restart", c.handshake())
 c.associate()
-ok("handoff after a restart", accepted(c)[3] == c.certificate.public_bytes(DER))
+ok("handoff after a restart", accepted(c)[-1] == c.certificate.public_bytes(DER))
+
+# ---- The real application: renegotiating to the public address
+
+app.close()
+with open(sys.argv[2] + ".swbrd", "w") as log:
+    command = [os.path.join(os.path.dirname(sys.argv[1]), "swbrd")]
+    swbrd = subprocess.Popen(command, stdout=log, stderr=log, env={**os.environ, "RUST_LOG": "info"})
+wait_for("swbrd", lambda: "Waiting for dtlsd" in open(sys.argv[2] + ".swbrd").read())
+os.chmod(APP, 0o666)
+d = Browser(0xABCDEF, 40003)
+ok("handshake for swbrd", d.handshake())
+d.associate()
+sctp.enable(d.sctp)
+readable = lambda: select.select([d.sctp], [], [], 0)[0]
+d.pump(3, lambda: select.select([], [d.sctp], [], 0)[1])  # Connected
+sctp.send(d.sctp, json.dumps({"description": {"type": "offer", "sdp": sctp.offer(*sctp.DATA)}}).encode(), sctp.TEXT)
+d.pump(3, readable)
+sdp = json.loads(sctp.receive(d.sctp)[0])["description"]["sdp"].split("\r\n")
+candidate = next(line for line in sdp if line.startswith("a=candidate:")).split()
+ok("candidate", (candidate[4], int(candidate[5])) == (address(server.mirror, d.x), d.port), candidate)
+used = "SHA256:" + ":".join(f"{b:02X}" for b in d.dtls.get_peer_certificate().to_cryptography().fingerprint(hashes.SHA256()))
+ok("fingerprint", "a=fingerprint:" + used.replace("SHA256:", "sha-256 ") in sdp, sdp)
+d.udp, d.net = d.open(), server.mirror
+ok("ICE at the candidate", binding(*d.to()))
+for size in (5, 50000):
+    data = os.urandom(size)
+    sctp.send(d.sctp, data, sctp.BINARY)
+    d.pump(3, readable)
+    ok(f"echo of {size} bytes at the candidate", sctp.receive(d.sctp)[0] == data and d.source == d.to(), d.source)
+ok("no fragmentation by swbrd", d.largest <= 1280 - 48, d.largest)
 
 os.setns(home, CLONE_NEWNET)
+swbrd.terminate()
 server.stop()
 trouble = [line for line in server.log().splitlines() if any(w in line for w in ("WARN", "ERROR", "panicked"))]
 ok("nothing to warn about", not trouble, trouble[:5] or "")

@@ -1,9 +1,9 @@
 [Unit]
 Description=switchboard DTLS daemon
 Documentation=https://github.com/evan-brass/swbrd
-Wants=network-online.target
+Wants=network-online.target switchboard-swbrd.service
 # The address that SCTP listens on has to be there already
-After=network-online.target systemd-modules-load.service systemd-tmpfiles-setup.service
+After=network-online.target systemd-modules-load.service systemd-tmpfiles-setup.service switchboard-swbrd.service
 
 [Service]
 Type=exec

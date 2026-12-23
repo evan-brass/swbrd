@@ -7,6 +7,7 @@ TURND_ARGS="--prefix 2a01:4ff:1f0:7e46::/64"
 DTLSD_ARGS="--prefix 2a01:4ff:1f0:7e46::/64"
 # The certificate comes from LoadCredential in switchboard-tlsd.service.
 TLSD_ARGS=""
+SWBRD_ARGS=""
 HTTPD_ARGS="--root /var/www"
 
 RUST_LOG=info

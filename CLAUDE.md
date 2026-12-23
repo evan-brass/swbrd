@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-A Linux-only TURN server (STUN/TURN over UDP and TCP on port 3478) written as a Cargo workspace (edition 2024, resolver 3) with five crates, plus the older JavaScript client, tests, site and host configuration (see "Outside the workspace"):
+A Linux-only TURN server (STUN/TURN over UDP and TCP on port 3478) written as a Cargo workspace (edition 2024, resolver 3) with six crates, plus the older JavaScript client, tests, site and host configuration (see "Outside the workspace"):
 
 - `crates/stun`: `no_std`, zero-copy STUN/TURN message encoding and decoding (only the TURN extensions needed for UDP allocations).
 - `crates/tlsd`: the TLS daemon. It does handshakes on :443 and :5349, has the kernel take over the encryption (kTLS), and passes each socket to an application. In `src/`:
@@ -17,6 +17,9 @@ A Linux-only TURN server (STUN/TURN over UDP and TCP on port 3478) written as a 
 - `crates/httpd`: the HTTP daemon. It serves static files to the HTTPS connections that `tlsd` passes it, and redirects plain HTTP to HTTPS. In `src/`:
   - `main.rs`: startup, the event loop, accepting and receiving from `tlsd`. `args.rs`: the arguments. `handoff.rs`: receiving sockets (a copy of turnd's).
   - `request.rs`: parsing the head (httparse) and choosing the answer. `response.rs`: opening files and writing heads. `conn.rs`: a connection's reading and sending.
+- `crates/swbrd`: the application behind `dtlsd`: the clients' data channels. In `src/`:
+  - `main.rs`: startup, the event loop and receiving clients. `args.rs`: the arguments (none). `handoff.rs`: receiving from `dtlsd`.
+  - `sctp.rs`: messages with their stream and PPID. `conn.rs`: a client's association. `signal.rs`: answering SDP offers (sdp-types).
 - `crates/turnd`: the TURN server. In `src/`:
   - `main.rs`: startup, worker processes and the event loop. `args.rs`: the arguments.
   - `server.rs`: the `Server` state and its event handlers.
@@ -34,16 +37,18 @@ cargo test -p turnd                      # unit tests, including UDP sockets on 
 cargo test -p dtlsd                      # unit tests, except the one that needs root (scripts/test.sh dtls)
 cargo test -p httpd                      # unit tests, including TCP on loopback and files in the temp directory
 scripts/test.sh                          # end-to-end tests of the real binary, in network namespaces (no privileges needed, 2-3 minutes)
-scripts/test.sh e2e routed tls http      # only those: everything but `tick` (which waits for a 2 minute tick) and `dtls`. `tls` and `http` need `sudo modprobe tls` first
+scripts/test.sh e2e routed tls http swbrd  # only those: everything but `tick` (which waits for a 2 minute tick) and `dtls`. `tls` and `http` need `sudo modprobe tls` first, `swbrd` needs sctp
+cargo test -p swbrd                      # unit tests
 scripts/test.sh dtls                     # dtlsd's, with sudo: sk_lookup needs real root. In network namespaces too
 ./cycle.sh --jobs 4 --prefix <routed /64>  # build, then run turnd under lldb with CAP_NET_ADMIN via sudo systemd-run, RUST_LOG=trace
 ./cycle-tls.sh                           # build, then run tlsd on :8443 and :5349 with the certificate of local.evan-brass.net
 ./cycle-http.sh --root <dir> --http-port 8080 --https-port 8443  # build, then run httpd
+./cycle-swbrd.sh                         # build, then run swbrd
 ./cycle-dtls.sh --prefix <routed /64>    # build, then run dtlsd. --sctp-address (default <prefix>::1) must be an address of this machine
 scripts/deploy.sh build|deploy|rollback|site  # cross build the amd64 .deb (packaging/switchboard), install it on the VPS, or copy var/www there
 ```
 
-All four programs need `/run/switchboard` to exist: the scripts have systemd create it (`RuntimeDirectory`, preserved because they share it).
+All five programs need `/run/switchboard` to exist: the scripts have systemd create it (`RuntimeDirectory`, preserved because they share it).
 
 Running the server needs `CAP_NET_ADMIN` (it creates TUN devices). Without sudo, it runs in a network namespace: `unshare -rn`. `--prefix` (/64 or shorter) must be routed to this machine for peers to reach it: the default `2001:db8::/64` only works locally. IPv6 forwarding must be on (`net.ipv6.conf.all.forwarding`): the package's sysctl.d, the cycle scripts and the tests see to that, and the daemons only warn. Logging uses `tracing` with `RUST_LOG`.
 
@@ -81,10 +86,18 @@ Messages can be read at any alignment (`Stun::id` is an `Unalign<Txid>`), so fra
 - **Moving:** during the handshake, we send to wherever the last datagram came from. After it, a client moves only by sending new SCTP data (authentic, and not a replay).
 - **SCTP:** plaintext becomes IPv6 packets from the mirror address to `--sctp-address`, whatever the port. SCTP's checksum doesn't cover addresses. Only :5000 is ours, and paired: others can listen on other ports, or have them dstnat'ed, without knowing the certificate.
 - **The listener** is bound to the TUN, so that strangers can't reach it. Accepted sockets are unbound again (CAP_NET_RAW), because the kernel doesn't match ICMP errors to associations that are bound to an interface: SCTP would never learn its MTU. Stream resets have to be negotiated, so they're enabled there.
-- **Handoff:** a datagram to `/run/switchboard/app-sctp` with the association's socket (`SCM_RIGHTS`), and as data the mirror address (16 bytes), the UDP port (2 bytes, big endian) and the client's certificate (DER). The address and port work as an ICE candidate for a direct connection.
+- **Handoff:** a datagram to `/run/switchboard/app-sctp` with the association's socket (`SCM_RIGHTS`), and as data the mirror address (16 bytes), the UDP port (2 bytes, big endian), the SHA-256 of our own certificate (32 bytes) and the client's certificate (DER). Our fingerprint is there because SDP answers have to repeat it, and connections outlive the certificates' rotation. The address and port work as an ICE candidate for a direct connection.
 - **What the application has to do:** set `SCTP_MAXSEG` before sending (a chunk that doesn't fit the path can't be split again, and stalls the association), and leave heartbeats on (we close connections after 120 s without data from the client).
 - **Path MTU:** when the kernel refuses a datagram, SCTP gets a Packet Too Big. Neither goes below 1280.
-- **Closing** a connection first accepts what's waiting, then sends the kernel an ABORT in the client's name: an association must not outlive its client's claim to the address.
+- **Closing** a connection first accepts what's waiting, then sends the kernel an ABORT in the client's name: an association must not outlive its client's claim to the address. The reverse doesn't hold: without an association (or application), DTLS stays until it times out, since something else may use it later.
+
+### swbrd
+- **One process, one `mio` loop**, without privileges. It binds `/run/switchboard/app-sctp`, and a connection's token is its index in the slab. After 64 messages it's another client's turn (reregistering reports what's left).
+- **dc0** (stream 0, `Conn.dc`) is all there is: text (PPID 51) is signaling, and binary (53, 57) is echoed, for testing. Other streams, and DCEP, are ignored.
+- **Signaling:** `Conn` sends `{"description": ...}` and `{"candidate": ...}`. We answer offers and ignore the rest: `dtlsd` doesn't need clients' candidates. We never send offers.
+- **The answer** accepts the data channels and refuses media (port 0). Its only candidate is the public address and port from the handoff, so clients can leave the TURN server that they had to start with. The ICE credentials are those that `src/conn.js` made up, always: Firefox refuses an answer that changes them without an ICE restart, and we can't tell whether there was one. dtlsd's fingerprint has to be repeated too.
+- **Messages** are at most 64 KiB, also in the answer. Larger ones close the association. One that the kernel delivers in parts (no `MSG_EOR`) is put together per connection.
+- **Backpressure:** at most one reply waits for room, and until it's sent we don't read.
 
 ### httpd
 - **One process, one `mio` loop**, HTTP/1.1 only (hyper has no sans-io API, and HTTP/2 isn't worth an async runtime). `tlsd` doesn't offer `h2` for that reason. The listener's token is `usize::MAX`, the handoff socket's `usize::MAX - 1`, and a connection's is its index in the slab. Accepting and receiving go after the other events of a batch, as in `tlsd`.
