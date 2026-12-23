@@ -1,0 +1,12 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+install|upgrade)
+	# turnd's old name. Packages from then don't stop it, and through SO_REUSEPORT it would keep some of turnd's clients.
+	if [ -d /run/systemd/system ] && [ -e /usr/lib/systemd/system/switchboard-turnserver.service ]; then
+		systemctl disable --now switchboard-turnserver.service || true
+	fi
+	;;
+esac
+exit 0

@@ -162,7 +162,7 @@ mod tests {
 		assert_eq!(crc32c(b"123456789"), 0xe306_9283);
 	}
 
-	/// fe80::1.1234 > fe80::2.5678, payload "abc": checksum computed independently, as in turnserver
+	/// fe80::1.1234 > fe80::2.5678, payload "abc": checksum computed independently, as in turnd
 	#[test]
 	fn udp_checksum() {
 		let src = SocketAddrV6::new("fe80::1".parse().unwrap(), 1234, 0, 0);

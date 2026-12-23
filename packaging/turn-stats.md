@@ -9,7 +9,7 @@ package) loads them at boot by including `/etc/nftables.d/*.nft`.
 
 ## What is counted
 
-Every ICMP/ICMPv6 packet that crosses one of turnserver's TUN interfaces (in either direction) is
+Every ICMP/ICMPv6 packet that crosses one of turnd's TUN interfaces (in either direction) is
 counted **once**, in the `forward` hook, by type. Each worker process (`--jobs N`) has its own TUN,
 `turn0`, `turn1`, ..., so the rules match `"turn*"`.
 
@@ -39,18 +39,18 @@ the ASCII letters, so text probes count as QUIC.
 
 ## Where ICMP comes from (the direction analysis)
 
-The turnserver routes **every** relayed packet out its TUN, and only checks whether an allocation
+`turnd` routes **every** relayed packet out its TUN, and only checks whether an allocation
 exists when it reads a packet back off a TUN. Allocation-to-allocation traffic therefore hairpins
-TUN -> kernel -> TUN (the same TUN, or another worker's). The turnserver sends ICMPv6 Port
+TUN -> kernel -> TUN (the same TUN, or another worker's). turnd sends ICMPv6 Port
 Unreachable (type 1 code 4) for UDP to a relayed address with no allocation, and ICMPv6 errors
-(Packet Too Big among them) when delivering to a client fails (`crates/turnserver/src/server.rs`). Hetzner's
+(Packet Too Big among them) when delivering to a client fails (`crates/turnd/src/server.rs`). Hetzner's
 routers send no-route replies for what the relay forwards out eth0 that has nowhere to go (e.g.
 ICE pairing `::ffff:0:0/96` addresses).
 
 | Situation                                        | Original UDP     | ICMP from                  | ICMP iif -> oif |
 |--------------------------------------------------|------------------|----------------------------|-----------------|
-| Outside host scans the relay range               | eth0 -> TUN      | turnserver, Port Unreach   | turn -> eth0    |
-| An allocation scans the relay range              | TUN -> TUN       | turnserver, Port Unreach   | turn -> turn    |
+| Outside host scans the relay range               | eth0 -> TUN      | turnd, Port Unreach        | turn -> eth0    |
+| An allocation scans the relay range              | TUN -> TUN       | turnd, Port Unreach        | turn -> turn    |
 | An allocation scans the public IPv6 internet     | TUN -> eth0      | remote host/router/Hetzner | eth0 -> turn    |
 | Peer closed without telling the other side       | TUN -> eth0      | remote host (code 4)       | eth0 -> turn    |
 | ICE pairs an unroutable (`::ffff:0:0/96`) address | TUN -> eth0      | Hetzner no-route (code 0)  | eth0 -> turn    |
@@ -95,7 +95,7 @@ allocs / to alloc) that was removed earlier.
   /64 instead. The kernel answers that itself with a Destination Unreachable, code 0 (no route),
   rate-limited by `net.ipv6.icmp.ratelimit`. It goes through `output`, so it isn't counted.
   (`Type=blackhole` would drop silently instead.)
-- Segmentation offload: turnserver writes runs of equal-sized datagrams to the TUN as one
+- Segmentation offload: turnd writes runs of equal-sized datagrams to the TUN as one
   `GSO_UDP_L4` packet, and NICs with `rx-udp-gro-forwarding` on pass coalesced datagrams up. The
   `forward` hook sees such a batch once, before it is split, so `*_packets` counts batches, not
   datagrams, and `*_bytes` misses the UDP/IPv6 headers of all but the first. Bytes are close;

@@ -1,9 +1,11 @@
 #!/bin/sh
 set -e
-UNITS="switchboard-turn-stats.timer switchboard-tlsd.service switchboard-httpd.service switchboard-dtlsd.service switchboard-turnserver.service"
+UNITS="switchboard-turn-stats.timer switchboard-tlsd.service switchboard-httpd.service switchboard-dtlsd.service switchboard-turnd.service"
 
 case "$1" in
-remove)
+# On upgrades too, because the other version may not have the same units: one that keeps running would share its ports
+# with its successor. postinst enables and starts them again.
+remove|upgrade)
 	if [ -d /run/systemd/system ]; then
 		systemctl disable --now $UNITS || true
 	fi

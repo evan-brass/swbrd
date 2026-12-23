@@ -16,7 +16,7 @@ table inet turn_stats {
         counter proto_rtcp { }
         counter proto_unknown { }
 
-        # ICMP crossing a turnserver TUN (turn0, turn1, ...) in either direction, counted
+        # ICMP crossing a turnd TUN (turn0, turn1, ...) in either direction, counted
         # once.  Direction is deliberately not split -- see 40-turn-stats.md.
         # Time Exceeded and any ICMPv4 (the relay is IPv6-only) land in other.
         counter icmp_unreach { }

@@ -9,7 +9,7 @@ cargo build
 logs=target/test-logs
 mkdir -p "$logs"
 # A copy, so that a build in the meantime doesn't matter
-cp --remove-destination target/debug/turnserver target/debug/tlsd target/debug/httpd target/debug/dtlsd "$logs/"
+cp --remove-destination target/debug/turnd target/debug/tlsd target/debug/httpd target/debug/dtlsd "$logs/"
 
 tests=("$@")
 [ $# -gt 0 ] || tests=(e2e routed tick tls http)
@@ -23,9 +23,9 @@ run() {
 	case $1 in
 	dtls)
 		sudo timeout 30 unshare -n "$logs/dtlsd-unit" --ignored &&
-			sudo timeout -k 5 100 unshare --kill-child -nmpf --mount-proc python3 -B scripts/dtls.py "$logs/turnserver" "$logs/dtls.server.log"
+			sudo timeout -k 5 100 unshare --kill-child -nmpf --mount-proc python3 -B scripts/dtls.py "$logs/turnd" "$logs/dtls.server.log"
 		;;
-	*) timeout -k 5 240 unshare --kill-child -rnpf --mount-proc python3 -B "scripts/$1.py" "$logs/turnserver" "$logs/$1.server.log" ;;
+	*) timeout -k 5 240 unshare --kill-child -rnpf --mount-proc python3 -B "scripts/$1.py" "$logs/turnd" "$logs/$1.server.log" ;;
 	esac
 }
 pids=()

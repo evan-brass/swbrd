@@ -5,5 +5,5 @@ members = [
 	"crates/httpd",
 	"crates/stun",
 	"crates/tlsd",
-	"crates/turnserver"
+	"crates/turnd"
 ]

@@ -18,7 +18,7 @@ Restart=on-failure
 # One fd per client
 LimitNOFILE=1048576
 EnvironmentFile=/etc/default/switchboard
-ExecStart=/usr/libexec/switchboard/turnserver $TURNSERVER_ARGS
+ExecStart=/usr/libexec/switchboard/turnd $TURND_ARGS
 
 [Install]
 WantedBy=multi-user.target

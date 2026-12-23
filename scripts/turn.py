@@ -257,7 +257,7 @@ def servers():
                 name, rest = f.read().split(" (", 1)[1].rsplit(") ", 1)
         except FileNotFoundError:
             continue
-        if name == "turnserver" and rest[0] != "Z":
+        if name == "turnd" and rest[0] != "Z":
             pids.append(int(pid))
     return pids
 

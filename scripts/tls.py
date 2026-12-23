@@ -1,4 +1,4 @@
-"""tlsd: handshakes, choosing the application, and TURN clients over TLS that it passes to turnserver"""
+"""tlsd: handshakes, choosing the application, and TURN clients over TLS that it passes to turnd"""
 
 import os
 import signal
@@ -340,14 +340,14 @@ os.unlink("/run/switchboard/app-http1")
 c = context("http/1.1").wrap_socket(socket.create_connection(("::1", HTTPS)))
 ok("missing application", closed(c))
 
-# ---- Restarting turnserver
+# ---- Restarting turnd
 server.stop()
-ok("turnserver is stopped", closed(context().wrap_socket(socket.create_connection(("::1", TURNS)))))
+ok("turnd is stopped", closed(context().wrap_socket(socket.create_connection(("::1", TURNS)))))
 server.start()
 c = Client("::1", TURNS, tls=context())
 c.allocate()
 c.send(indication(peer.address, b"again"))
-ok("turnserver is back", peer.receive() == (b"again", c.relay))
+ok("turnd is back", peer.receive() == (b"again", c.relay))
 
 # ---- Those connections that go nowhere
 time.sleep(max(0, stalled_since + 21 - time.monotonic()))

@@ -1,5 +1,5 @@
 //! Receiving HTTPS clients from `tlsd`: it does the handshake, then sends us the socket, which the kernel decrypts.
-//! The same as turnserver's.
+//! The same as turnd's.
 
 use std::{
 	fs,

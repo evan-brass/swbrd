@@ -15,9 +15,9 @@ A Linux-only TURN server (STUN/TURN over UDP and TCP on port 3478) written as a 
   - `conn.rs`: one connection (dimpl), without I/O. `deter.rs`: the certificates of `src/deter.js`. `ice.rs`: answering Binding requests.
   - `bpf.rs`: the sk_lookup program. `netlink.rs`: routes and rules. `udp.rs`, `tun.rs`, `packet.rs`, `sctp.rs`: sockets, the TUN and packets. `handoff.rs`: sending to the application.
 - `crates/httpd`: the HTTP daemon. It serves static files to the HTTPS connections that `tlsd` passes it, and redirects plain HTTP to HTTPS. In `src/`:
-  - `main.rs`: startup, the event loop, accepting and receiving from `tlsd`. `args.rs`: the arguments. `handoff.rs`: receiving sockets (a copy of turnserver's).
+  - `main.rs`: startup, the event loop, accepting and receiving from `tlsd`. `args.rs`: the arguments. `handoff.rs`: receiving sockets (a copy of turnd's).
   - `request.rs`: parsing the head (httparse) and choosing the answer. `response.rs`: opening files and writing heads. `conn.rs`: a connection's reading and sending.
-- `crates/turnserver`: the TURN server. In `src/`:
+- `crates/turnd`: the TURN server. In `src/`:
   - `main.rs`: startup, worker processes and the event loop. `args.rs`: the arguments.
   - `server.rs`: the `Server` state and its event handlers.
   - `table.rs`: per-fd client state (port, lifetime, channel budget). `channels.rs`: channel bindings. `nonce.rs`: nonces.
@@ -30,13 +30,13 @@ A Linux-only TURN server (STUN/TURN over UDP and TCP on port 3478) written as a 
 ```sh
 cargo build                              # whole workspace
 cargo fmt                                # .rustfmt.toml: hard_tabs = true
-cargo test -p turnserver                 # unit tests, including UDP sockets on loopback (no privileges needed)
+cargo test -p turnd                      # unit tests, including UDP sockets on loopback (no privileges needed)
 cargo test -p dtlsd                      # unit tests, except the one that needs root (scripts/test.sh dtls)
 cargo test -p httpd                      # unit tests, including TCP on loopback and files in the temp directory
 scripts/test.sh                          # end-to-end tests of the real binary, in network namespaces (no privileges needed, 2-3 minutes)
 scripts/test.sh e2e routed tls http      # only those: everything but `tick` (which waits for a 2 minute tick) and `dtls`. `tls` and `http` need `sudo modprobe tls` first
 scripts/test.sh dtls                     # dtlsd's, with sudo: sk_lookup needs real root. In network namespaces too
-./cycle.sh --jobs 4 --prefix <routed /64>  # build, then run turnserver under lldb with CAP_NET_ADMIN via sudo systemd-run, RUST_LOG=trace
+./cycle.sh --jobs 4 --prefix <routed /64>  # build, then run turnd under lldb with CAP_NET_ADMIN via sudo systemd-run, RUST_LOG=trace
 ./cycle-tls.sh                           # build, then run tlsd on :8443 and :5349 with the certificate of local.evan-brass.net
 ./cycle-http.sh --root <dir> --http-port 8080 --https-port 8443  # build, then run httpd
 ./cycle-dtls.sh --prefix <routed /64>    # build, then run dtlsd. --sctp-address (default <prefix>::1) must be an address of this machine
@@ -95,7 +95,7 @@ Messages can be read at any alignment (`Stun::id` is an `Unalign<Txid>`), so fra
 - **Sending:** the head with `MSG_MORE`, then the file with `sendfile`, which kTLS encrypts in the kernel. A head that didn't fit is kept until the socket is writable.
 - **Closing:** when we close, we `shutdown(SHUT_WR)` and discard what arrives until the client closes, for about 5 s, so that a reset can't destroy the response. Connections without progress for 60 s are closed, checked every 10 s.
 
-### turnserver
+### turnd
 - **TLS clients** come from `tlsd` through `/run/switchboard/app-turn`. Unix sockets have no `SO_REUSEPORT`, so the first process binds it (replacing what was there) and the workers inherit it as their stdin: whichever wakes first takes the waiting sockets. They are `Kind::Tls`: streams like TCP, except that the kernel ignores `MSG_TRUNC` for kTLS, so frames are consumed by reading them over the ones just handled.
 - **Processes:** `--jobs N` processes each run a single-threaded `mio` loop (tokens are raw fds). The first starts the others from its own binary and arguments plus `--is-worker`. Each has its own sockets, TUN (`turn0`, `turn1`, ...), relay network (`<prefix>:<pid as two 16-bit groups>::/96`) and nonce key. `SO_REUSEPORT` keeps each client with one process. Workers exit with the first process, which logs but doesn't restart workers that died.
 - **Sockets:** unconnected UDP on 0.0.0.0:8743, 0.0.0.0:3478 and [::]:3478, a TCP listener on [::]:3478, and one socket per client. UDP sockets are set up by quinn-udp (PKTINFO, ECN, GRO). `udp::configure` then switches from its PMTU probe mode to `IP_PMTUDISC_DO`, and turns its timestamps off, because they push the ECN of coalesced IPv6 datagrams out of its control message buffer.

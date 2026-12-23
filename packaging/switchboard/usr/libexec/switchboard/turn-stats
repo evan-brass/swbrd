@@ -33,7 +33,7 @@ PROTOS = [
     ("unknown", "Other UDP", "#ff0000"),
 ]
 
-# ICMP crossing the turnserver interface, either direction, counted once: (key, legend, colour).
+# ICMP crossing the turnd interface, either direction, counted once: (key, legend, colour).
 # The nft counter is icmp_<key>, the RRD DS <key>_packets (no bytes: an ICMP error's size is just
 # the quoted packet, capped).  Why there is no in/out split: etc/nftables.d/40-turn-stats.md.
 ICMP_TYPES = [

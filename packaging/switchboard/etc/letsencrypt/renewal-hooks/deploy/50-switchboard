@@ -1,4 +1,4 @@
 #!/bin/sh
 # tlsd reads its certificate only when it starts. A restart only loses the handshakes in progress: the
-# connections already handed off belong to turnserver and httpd.
+# connections already handed off belong to turnd and httpd.
 systemctl try-restart switchboard-tlsd.service

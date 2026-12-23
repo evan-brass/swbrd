@@ -1,9 +1,9 @@
 [Unit]
 Description=switchboard TLS daemon
 Documentation=https://github.com/evan-brass/swbrd
-Wants=network-online.target switchboard-turnserver.service switchboard-httpd.service
+Wants=network-online.target switchboard-turnd.service switchboard-httpd.service
 # The applications first: a socket for an application that isn't listening yet is dropped
-After=network-online.target systemd-modules-load.service systemd-tmpfiles-setup.service switchboard-turnserver.service switchboard-httpd.service
+After=network-online.target systemd-modules-load.service systemd-tmpfiles-setup.service switchboard-turnd.service switchboard-httpd.service
 
 [Service]
 Type=exec

@@ -2,7 +2,7 @@
 
 # --prefix must be routed to this host: each process relays from <prefix>:<its pid>::/96 on its own TUN.
 # Add --jobs N for N processes, one per core.
-TURNSERVER_ARGS="--prefix 2a01:4ff:1f0:7e46::/64"
+TURND_ARGS="--prefix 2a01:4ff:1f0:7e46::/64"
 # The same --prefix. Clients' SCTP is delivered to its ::1, which must be an address of this host (or give --sctp-address).
 DTLSD_ARGS="--prefix 2a01:4ff:1f0:7e46::/64"
 # The certificate comes from LoadCredential in switchboard-tlsd.service.

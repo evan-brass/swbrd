@@ -6,7 +6,7 @@ use eyre::{OptionExt, Result, eyre};
 use ipnet::Ipv6Net;
 
 pub const USAGE: &str = "\
-Usage: turnserver [--jobs N] [--prefix NET]
+Usage: turnd [--jobs N] [--prefix NET]
   --jobs N      Total number of processes to run (default 1)
   --prefix NET  IPv6 network, /64 or shorter, that each process takes its relay /96 from (default 2001:db8::/64)
   --is-worker   Used by the first process to start the others";

@@ -315,8 +315,8 @@ for _ in range(2):
     sh(f"for f in {nft}/*.nft; do /usr/sbin/nft -f $f; done")
 with open(sys.argv[2] + ".turn", "w") as log:
     env = {**os.environ, "RUST_LOG": "info"}
-    turnserver = subprocess.Popen([sys.argv[1], "--prefix", f"{PREFIX}::/64"], stdout=log, stderr=log, env=env)
-wait_for("turnserver", lambda: "Relaying from" in open(sys.argv[2] + ".turn").read())
+    turnd = subprocess.Popen([sys.argv[1], "--prefix", f"{PREFIX}::/64"], stdout=log, stderr=log, env=env)
+wait_for("turnd", lambda: "Relaying from" in open(sys.argv[2] + ".turn").read())
 time.sleep(0.2)
 enter_clients()
 c = turn.Client("2001:db8:5::1")
@@ -445,7 +445,7 @@ ok("and has the new certificate", der == again.certificate.public_bytes(DER) != 
 # ---- Restarting, while an application still has a socket
 
 os.setns(home, CLONE_NEWNET)
-turnserver.terminate()
+turnd.terminate()
 server.stop()
 ok("nothing is left", "dtls0" not in open("/proc/net/dev").read())
 sh("ip -6 rule del pref 100 ipproto udp")  # As systemd-networkd does

@@ -1,5 +1,5 @@
 #!/usr/sbin/nft -f
-# TURN clients can't use TURN through TURN. Only UDP is relayed, so turnserver's UDP port is all there is to close.
+# TURN clients can't use TURN through TURN. Only UDP is relayed, so turnd's UDP port is all there is to close.
 # Declare-delete-define: `nft -f` on this file replaces exactly table inet turn_input.
 
 table inet turn_input {}
